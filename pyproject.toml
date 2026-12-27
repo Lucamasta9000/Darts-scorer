@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oche-darts-scorer"
+version = "2.0.0"
+description = "Cross-platform single-camera X01 darts scorer web app"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "flask>=2.3",
+  "numpy>=1.24",
+  "opencv-python-headless>=4.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+oche = "oche.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["oche*"]
+
+[tool.setuptools.package-data]
+oche = ["templates/*.html", "static/css/*.css", "static/js/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
