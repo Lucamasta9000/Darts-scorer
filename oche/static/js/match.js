@@ -1,4 +1,4 @@
-import { createLiveConnection, postJSON } from "./api.js";
+import { createLiveConnection, getJSON, postJSON } from "./api.js";
 import { isSoundEnabled, playCue, setSoundEnabled } from "./audio.js";
 import {
   bindSheetClosers,
@@ -28,6 +28,7 @@ const state = {
   modalMult: 1,
   newGameScore: 501,
   editingDartId: null,
+  snapReady: false,
   wireframeOn: false,
   maskOn: false,
   keypadOpen: true,
@@ -233,8 +234,14 @@ function displayCode(code) {
 function openCorrectSheet(dart) {
   if (!dart || dart.id === null || dart.id === undefined) return;
   state.editingDartId = dart.id;
+  state.snapReady = false;
   document.getElementById("correct-title").textContent = `Edit ${displayCode(dart.code)}`;
   setModalMult(1);
+
+  const snapTabBtn = document.querySelector('#correct-seg button[data-tab="snap"]');
+  if (snapTabBtn) {
+    snapTabBtn.disabled = !dart.has_snapshot;
+  }
 
   const img = document.getElementById("correct-img");
   const snapTab = dart.has_snapshot ? "snap" : "manual";
@@ -248,9 +255,11 @@ function openCorrectSheet(dart) {
 }
 
 function switchCorrectTab(tab) {
-  setSegActive("correct-seg", (b) => b.dataset.tab === tab);
-  document.getElementById("correct-snap-pane").classList.toggle("is-hidden", tab !== "snap");
-  document.getElementById("correct-manual-pane").classList.toggle("is-hidden", tab !== "manual");
+  const snapTabBtn = document.querySelector('#correct-seg button[data-tab="snap"]');
+  const targetTab = tab === "snap" && snapTabBtn && snapTabBtn.disabled ? "manual" : tab;
+  setSegActive("correct-seg", (b) => b.dataset.tab === targetTab);
+  document.getElementById("correct-snap-pane").classList.toggle("is-hidden", targetTab !== "snap");
+  document.getElementById("correct-manual-pane").classList.toggle("is-hidden", targetTab !== "manual");
   requestAnimationFrame(() => syncSeg(document.getElementById("modal-mult-seg")));
 }
 
@@ -351,6 +360,8 @@ function applyState(data) {
     if (!data.camera_connected) {
       camDot.classList.add("red");
       camText.textContent = "Offline";
+    } else if (g && g.finished) {
+      camText.textContent = "Complete";
     } else if (g && g.turn_status === "bust") {
       camDot.classList.add("red");
       camText.textContent = "Pull darts";
@@ -397,7 +408,7 @@ function applyState(data) {
       card.classList.remove("shake");
       void card.offsetWidth;
       card.classList.add("shake");
-    } else if (g.turn_status === "win" && state.prevStatus !== "win") {
+    } else if (g.turn_status === "win" && state.prevStatus !== "win" && state.prevStatus !== "finished") {
       playCue("win");
     } else if (g.turn_status === "review" && g.current_turn_total === 180 && state.prevStatus !== "review") {
       playCue("180");
@@ -446,7 +457,7 @@ function applyState(data) {
       const pill = p.won
         ? '<span class="state-pill" style="font-size:14px; padding:5px 14px;">Winner</span>'
         : isActive
-          ? `<span class="state-pill${isBust ? " bust" : ""}" style="font-size:14px; padding:5px 14px;">${isBust ? "Bust" : "Throwing"}</span>`
+          ? `<span class="state-pill${isBust ? " bust" : ""}" style="font-size:14px; padding:5px 14px;">${isBust ? "Bust" : g.turn_status === "win" ? "Checkout" : "Throwing"}</span>`
           : "";
       return `<div class="tv-card${isActive ? " active" : ""}">
         <div class="tv-card-top">
@@ -556,7 +567,7 @@ function applyState(data) {
   }
 
   state.prevDartCount = newDartCount;
-  state.prevStatus = g.turn_status;
+  state.prevStatus = g.finished ? "finished" : g.turn_status;
   state.prevScores = g.players.map((p) => p.display_score);
   requestAnimationFrame(() => {
     syncSeg(document.getElementById("mult-seg"));
@@ -695,15 +706,27 @@ function initPage() {
   document.getElementById("retry-cam-btn").addEventListener("click", retryCam);
   document.getElementById("placeholder-retry-btn").addEventListener("click", retryCam);
 
-  // Snapshot tap correction (guarded against naturalWidth === 0)
-  document.getElementById("correct-img").addEventListener("click", (e) => {
+  // Snapshot tap correction (guarded against BLANK_GIF / incomplete load / zero rect)
+  const correctImg = document.getElementById("correct-img");
+  correctImg.addEventListener("load", () => {
+    state.snapReady = Boolean(
+      correctImg.naturalWidth > 1 &&
+        correctImg.naturalHeight > 1 &&
+        correctImg.src !== BLANK_GIF
+    );
+  });
+  correctImg.addEventListener("error", () => {
+    state.snapReady = false;
+  });
+  correctImg.addEventListener("click", (e) => {
     if (state.editingDartId === null) return;
     const img = e.currentTarget;
-    if (!img.naturalWidth || !img.naturalHeight) {
+    if (!state.snapReady || !img.naturalWidth || !img.naturalHeight) {
       showToast("Snapshot is still loading");
       return;
     }
     const rect = img.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return;
     const px = ((e.clientX - rect.left) / rect.width) * img.naturalWidth;
     const py = ((e.clientY - rect.top) / rect.height) * img.naturalHeight;
     runAction(() => postJSON("/api/correct_dart", { id: state.editingDartId, px, py })).then((res) => {
@@ -741,8 +764,18 @@ function initPage() {
     }
   });
 
+  window.addEventListener("hashchange", () => {
+    setViewMode(window.location.hash === "#tv" ? "tv" : "match");
+  });
   document.addEventListener("visibilitychange", syncVideoFeed);
   window.addEventListener("resize", syncVideoFeed);
+
+  // Hydrate immediately so initial empty/match UI paints without waiting for SSE handshake.
+  getJSON("/api/state")
+    .then((data) => {
+      if (!state.app) applyState(data);
+    })
+    .catch(() => {});
 
   // Live SSE with automatic polling fallback
   createLiveConnection({

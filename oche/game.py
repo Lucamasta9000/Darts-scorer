@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -13,6 +14,14 @@ from oche.config import atomic_write_json, load_json_safe
 
 MAX_PLAYERS = 8
 _CODE_RE = re.compile(r"^([DT]?)(\d{1,2})$")
+
+
+def _safe_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be an integer.")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{name} must be finite.")
+    return int(value)
 
 
 @dataclass
@@ -75,10 +84,8 @@ def parse_dart_input(
     code: str | None = None
 
     if segment is not None and multiplier is not None:
-        if isinstance(segment, bool) or isinstance(multiplier, bool):
-            raise ValueError("segment and multiplier must be integers.")
-        seg = int(segment)
-        mult = int(multiplier)
+        seg = _safe_int(segment, "segment")
+        mult = _safe_int(multiplier, "multiplier")
         if seg == 0 and mult == 0:
             code = "MISS"
         elif seg == 25 and mult == 1:
@@ -116,22 +123,24 @@ def parse_dart_input(
 
     computed_points = seg * mult
     if points is not None:
-        if isinstance(points, bool) or not isinstance(points, (int, float)):
-            raise ValueError("points must be an integer.")
-        pts_int = int(points)
+        pts_int = _safe_int(points, "points")
         if pts_int != computed_points:
             raise ValueError(
                 f"Points mismatch for {code}: expected {computed_points}, got {pts_int}."
             )
 
-    ts = float(timestamp) if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool) else time.time()
+    ts = (
+        float(timestamp)
+        if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool) and math.isfinite(float(timestamp))
+        else time.time()
+    )
     return Dart(
         segment=seg,
         multiplier=mult,
         points=computed_points,
         code=code,
         manual=bool(manual),
-        dart_id=int(dart_id) if dart_id is not None and not isinstance(dart_id, bool) else None,
+        dart_id=_safe_int(dart_id, "dart_id") if dart_id is not None and not isinstance(dart_id, bool) else None,
         px=float(px) if px is not None else None,
         py=float(py) if py is not None else None,
         snap_w=int(snap_w) if snap_w is not None else None,
@@ -211,15 +220,17 @@ class Game:
             cleaned = ["Player 1"]
         if len(cleaned) > MAX_PLAYERS:
             raise ValueError(f"Maximum of {MAX_PLAYERS} players supported.")
-        if isinstance(start_score, bool) or int(start_score) <= 0:
+        start_val = _safe_int(start_score, "start_score")
+        if start_val <= 0:
             raise ValueError("start_score must be a positive integer.")
 
         self.player_names: list[str] = cleaned
-        self.start_score: int = int(start_score)
+        self.start_score: int = start_val
         self.double_out: bool = bool(double_out)
         self.committed_turns: list[TurnRecord] = []
         self.current_player_idx: int = 0
         self.current_turn_darts: list[Dart] = []
+        self.last_truncated_dart_ids: list[int] = []
         self.finished: bool = False
         self.winner_idx: int | None = None
         self.log: list[str] = []
@@ -310,6 +321,7 @@ class Game:
         return new_ev["status"]
 
     def correct_dart(self, dart_id: int, new_dart: Dart) -> bool:
+        self.last_truncated_dart_ids = []
         if self.finished:
             return False
         target_idx: int | None = None
@@ -338,6 +350,8 @@ class Game:
         ev = self.evaluate_current_turn()
         term_idx = ev["terminal_idx"]
         if term_idx is not None and term_idx < len(self.current_turn_darts) - 1:
+            truncated = self.current_turn_darts[term_idx + 1 :]
+            self.last_truncated_dart_ids = [d.dart_id for d in truncated if d.dart_id is not None]
             self.current_turn_darts = self.current_turn_darts[: term_idx + 1]
 
         self._append_log(f"Edited {old.code} to {new_dart.code}")

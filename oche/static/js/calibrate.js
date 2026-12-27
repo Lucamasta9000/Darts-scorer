@@ -22,6 +22,54 @@ let pointsPx = [];
 let imgW = 0;
 let imgH = 0;
 let draggingIdx = null;
+let pendingCal = null;
+
+function updateStaleBanner(stale, notice) {
+  const banner = document.getElementById("cal-stale-banner");
+  const text = document.getElementById("cal-stale-banner-text");
+  if (!banner || !text) return;
+  const show = Boolean(stale || notice);
+  banner.classList.toggle("is-hidden", !show);
+  if (show) {
+    text.textContent = notice || "Calibration needs updating for the current camera or resolution.";
+  }
+}
+
+function applyPendingCalibration() {
+  if (!imgW || !imgH) return;
+  if (!pendingCal) {
+    if (pointsPx.length !== 4) {
+      pointsPx = defaultHandlesForSize(imgW, imgH);
+    }
+    syncHandles();
+    return;
+  }
+
+  const { points, calW, calH, stale, notice } = pendingCal;
+  pendingCal = null;
+  let effectiveNotice = notice || "";
+
+  if (points && points.length === 4 && calW > 0 && calH > 0) {
+    const calAR = calW / calH;
+    const imgAR = imgW / imgH;
+    if (stale || Math.abs(calAR - imgAR) > 0.05) {
+      pointsPx = defaultHandlesForSize(imgW, imgH);
+      if (!effectiveNotice) {
+        effectiveNotice = "Camera or aspect ratio changed. Please reposition handles and save calibration.";
+      }
+      updateStaleBanner(true, effectiveNotice);
+    } else {
+      const sx = imgW / calW;
+      const sy = imgH / calH;
+      pointsPx = points.map(([x, y]) => ({ x: x * sx, y: y * sy }));
+      updateStaleBanner(stale, effectiveNotice);
+    }
+  } else {
+    pointsPx = defaultHandlesForSize(imgW, imgH);
+    updateStaleBanner(stale, effectiveNotice);
+  }
+  syncHandles();
+}
 
 // Solve 8x8 linear system for exact 3x3 homography (board mm -> image px)
 function solveLinear8(A, b) {
@@ -107,7 +155,7 @@ function updateLoupe(px, py) {
   const loupe = document.getElementById("cal-loupe");
   const canvas = document.getElementById("cal-loupe-canvas");
   const readout = document.getElementById("cal-loupe-coords");
-  if (!img || !img.naturalWidth || !loupe || !canvas) return;
+  if (!img || !img.naturalWidth || !img.naturalHeight || !loupe || !canvas) return;
 
   loupe.classList.add("show");
   loupe.classList.toggle("flip-left", px > imgW * 0.55 && py > imgH * 0.55);
@@ -116,28 +164,27 @@ function updateLoupe(px, py) {
   const ctx = canvas.getContext("2d");
   const size = canvas.width;
   const cropRadius = 24;
+  const cropSize = cropRadius * 2;
+  const sw = Math.min(cropSize, img.naturalWidth);
+  const sh = Math.min(cropSize, img.naturalHeight);
+  const sx = Math.max(0, Math.min(img.naturalWidth - sw, px - sw / 2));
+  const sy = Math.max(0, Math.min(img.naturalHeight - sh, py - sh / 2));
+
   ctx.clearRect(0, 0, size, size);
   ctx.fillStyle = "#141618";
   ctx.fillRect(0, 0, size, size);
-  ctx.drawImage(
-    img,
-    px - cropRadius,
-    py - cropRadius,
-    cropRadius * 2,
-    cropRadius * 2,
-    0,
-    0,
-    size,
-    size
-  );
-  // Crisp center reticle
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, size, size);
+
+  // Reticle follows the actual handle position inside the clamped crop window
+  const rx = ((px - sx) / sw) * size;
+  const ry = ((py - sy) / sh) * size;
   ctx.strokeStyle = "rgba(255,255,255,0.85)";
   ctx.lineWidth = 2;
   ctx.beginPath();
-  ctx.moveTo(size / 2, 0);
-  ctx.lineTo(size / 2, size);
-  ctx.moveTo(0, size / 2);
-  ctx.lineTo(size, size / 2);
+  ctx.moveTo(rx, 0);
+  ctx.lineTo(rx, size);
+  ctx.moveTo(0, ry);
+  ctx.lineTo(size, ry);
   ctx.stroke();
 
   if (readout) readout.textContent = `${Math.round(px)}, ${Math.round(py)}`;
@@ -181,6 +228,7 @@ function syncHandles() {
       if (draggingIdx !== idx) return;
       const img = document.getElementById("cal-snapshot");
       const rect = img.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
       const x = Math.max(0, Math.min(imgW, ((e.clientX - rect.left) / rect.width) * imgW));
       const y = Math.max(0, Math.min(imgH, ((e.clientY - rect.top) / rect.height) * imgH));
       pointsPx[idx] = { x, y };
@@ -192,6 +240,7 @@ function syncHandles() {
     btn.addEventListener("pointerup", endDrag);
     btn.addEventListener("pointercancel", endDrag);
     btn.addEventListener("lostpointercapture", endDrag);
+    btn.addEventListener("blur", hideLoupe);
 
     btn.addEventListener("keydown", (e) => {
       const step = e.shiftKey ? 5 : 1;
@@ -279,25 +328,32 @@ async function loadInitialStateAndSettings() {
     const valS = document.getElementById("val-settle");
     if (rngS && valS) { rngS.value = String(s.settle_ms); valS.textContent = String(s.settle_ms); }
 
-    if (
-      st.calibration_points_px &&
-      st.calibration_points_px.length === 4 &&
-      st.calibrated_width &&
-      st.calibrated_height &&
-      imgW > 0
-    ) {
-      const sx = imgW / st.calibrated_width;
-      const sy = imgH / st.calibrated_height;
-      pointsPx = st.calibration_points_px.map(([x, y]) => ({ x: x * sx, y: y * sy }));
-      syncHandles();
-    } else if (st.calibration_points_px && st.calibration_points_px.length === 4) {
-      pointsPx = st.calibration_points_px.map(([x, y]) => ({ x, y }));
+    pendingCal = {
+      points: st.calibration_points_px || null,
+      calW: st.calibrated_width || 0,
+      calH: st.calibrated_height || 0,
+      stale: Boolean(st.calibration_stale),
+      notice: st.calibration_notice || "",
+    };
+    updateStaleBanner(pendingCal.stale, pendingCal.notice);
+    if (imgW > 0 && imgH > 0) {
+      applyPendingCalibration();
     }
 
     await scanCameras(s.camera_index);
   } catch (err) {
     showToast(err.message || "Could not load settings");
   }
+}
+
+function handleSnapshotLoaded() {
+  const img = document.getElementById("cal-snapshot");
+  const placeholder = document.getElementById("cal-placeholder");
+  if (!img || !img.naturalWidth || !img.naturalHeight) return;
+  imgW = img.naturalWidth;
+  imgH = img.naturalHeight;
+  if (placeholder) placeholder.classList.add("is-hidden");
+  applyPendingCalibration();
 }
 
 function initPage() {
@@ -318,29 +374,30 @@ function initPage() {
 
   const img = document.getElementById("cal-snapshot");
   const placeholder = document.getElementById("cal-placeholder");
-  img.addEventListener("load", () => {
-    if (!img.naturalWidth || !img.naturalHeight) return;
-    imgW = img.naturalWidth;
-    imgH = img.naturalHeight;
-    placeholder.classList.add("is-hidden");
-    if (pointsPx.length !== 4) {
-      pointsPx = defaultHandlesForSize(imgW, imgH);
-    }
-    syncHandles();
-  });
+  img.addEventListener("load", handleSnapshotLoaded);
   img.addEventListener("error", () => {
     imgW = 0;
     imgH = 0;
+    pointsPx = [];
+    hideLoupe();
+    const layer = document.getElementById("cal-handles-layer");
+    const svg = document.getElementById("cal-wireframe-svg");
+    if (layer) layer.innerHTML = "";
+    if (svg) svg.innerHTML = "";
     placeholder.classList.remove("is-hidden");
     document.getElementById("cal-save-btn").disabled = true;
   });
+  if (img.complete && img.naturalWidth > 0) {
+    handleSnapshotLoaded();
+  }
 
   // Allow clicking empty image spots to place points sequentially when reset
   img.addEventListener("click", (e) => {
     if (!img.naturalWidth || pointsPx.length >= 4) return;
     const rect = img.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * imgW;
-    const y = ((e.clientY - rect.top) / rect.height) * imgH;
+    if (rect.width === 0 || rect.height === 0) return;
+    const x = Math.max(0, Math.min(imgW, ((e.clientX - rect.left) / rect.width) * imgW));
+    const y = Math.max(0, Math.min(imgH, ((e.clientY - rect.top) / rect.height) * imgH));
     pointsPx.push({ x, y });
     syncHandles();
   });
@@ -368,7 +425,9 @@ function initPage() {
       return;
     }
     try {
-      await postJSON("/api/calibrate", { points: pointsPx, width: imgW, height: imgH });
+      const res = await postJSON("/api/calibrate", { points: pointsPx, width: imgW, height: imgH });
+      const st = res && res.state;
+      updateStaleBanner(Boolean(st && st.calibration_stale), (st && st.calibration_notice) || "");
       showToast("Calibration saved");
     } catch (err) {
       showToast(err.message || "Invalid calibration points");
@@ -385,7 +444,17 @@ function initPage() {
     try {
       const res = await postJSON("/api/camera", { index: idx });
       if (res.ok) {
-        showToast("Camera switched");
+        const st = res.state || {};
+        pendingCal = {
+          points: st.calibration_points_px || null,
+          calW: st.calibrated_width || 0,
+          calH: st.calibrated_height || 0,
+          stale: Boolean(st.calibration_stale),
+          notice: st.calibration_notice || "",
+        };
+        pointsPx = [];
+        updateStaleBanner(pendingCal.stale, pendingCal.notice);
+        showToast(st.calibration_notice ? `Camera switched — ${st.calibration_notice}` : "Camera switched");
         window.setTimeout(refreshSnapshot, 300);
       } else {
         showToast(res.error || "Could not open selected camera");
@@ -409,10 +478,18 @@ function initPage() {
         use_pca_tip: isSwitchOn(document.getElementById("sw-pca-tip")),
         use_shadow_filter: isSwitchOn(document.getElementById("sw-shadow-filter")),
       });
-      showToast("Settings applied");
-      if (res.state && res.state.calibration_notice) {
-        showToast(res.state.calibration_notice);
-      }
+      const st = res.state || {};
+      pendingCal = {
+        points: st.calibration_points_px || null,
+        calW: st.calibrated_width || 0,
+        calH: st.calibrated_height || 0,
+        stale: Boolean(st.calibration_stale),
+        notice: st.calibration_notice || "",
+      };
+      pointsPx = [];
+      updateStaleBanner(pendingCal.stale, pendingCal.notice);
+      const notice = st.calibration_notice;
+      showToast(notice ? `Settings applied — ${notice}` : "Settings applied");
       window.setTimeout(refreshSnapshot, 250);
     } catch (err) {
       showToast(err.message || "Could not apply settings");

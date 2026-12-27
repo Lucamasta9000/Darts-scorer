@@ -61,19 +61,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Could not bind to {args.host}:{args.port} ({exc}). Try --port 5050.", file=sys.stderr)
         return 1
 
-    stopped = threading.Event()
+    shutdown_lock = threading.Lock()
+    shutdown_started = threading.Event()
+    shutdown_done = threading.Event()
 
     def shutdown_all() -> None:
-        if stopped.is_set():
+        if shutdown_started.is_set():
+            shutdown_done.wait(timeout=5.0)
             return
-        stopped.set()
-        ctx.shutdown_event.set()
-        ctx.broadcaster.shutdown()
-        ctx.detector.stop()
-        try:
-            server.shutdown()
-        except Exception:
-            pass
+        with shutdown_lock:
+            if shutdown_started.is_set():
+                return
+            shutdown_started.set()
+            try:
+                ctx.shutdown_event.set()
+                ctx.broadcaster.shutdown()
+                ctx.detector.stop()
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+            finally:
+                shutdown_done.set()
 
     def handle_signal(_signum, _frame) -> None:
         threading.Thread(target=shutdown_all, daemon=True).start()

@@ -25,6 +25,8 @@ export function createLiveConnection({ onState, onConnectionChange }) {
   let pollTimer = null;
   let closed = false;
   let pollingActive = false;
+  let lastSeq = -1;
+  let sseGen = 0;
 
   function startPolling() {
     if (closed || pollingActive) return;
@@ -32,12 +34,17 @@ export function createLiveConnection({ onState, onConnectionChange }) {
     onConnectionChange(false);
     const tick = async () => {
       if (closed || !pollingActive) return;
+      const reqGen = sseGen;
       try {
         const data = await getJSON("/api/state");
-        onState(data);
-        onConnectionChange(true);
+        if (!closed && pollingActive && sseGen === reqGen) {
+          onState(data);
+          onConnectionChange(true);
+        }
       } catch (_err) {
-        onConnectionChange(false);
+        if (!closed && pollingActive) {
+          onConnectionChange(false);
+        }
       }
       if (!closed && pollingActive) {
         pollTimer = window.setTimeout(tick, 1500);
@@ -62,7 +69,18 @@ export function createLiveConnection({ onState, onConnectionChange }) {
     }
     try {
       source = new EventSource("/api/events");
+      source.onopen = () => {
+        lastSeq = -1;
+      };
       source.addEventListener("state", (evt) => {
+        if (evt.lastEventId !== undefined && evt.lastEventId !== "") {
+          const seq = Number(evt.lastEventId);
+          if (Number.isFinite(seq)) {
+            if (lastSeq >= 0 && seq < lastSeq) return;
+            lastSeq = seq;
+          }
+        }
+        sseGen += 1;
         stopPolling();
         onConnectionChange(true);
         try {

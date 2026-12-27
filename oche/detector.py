@@ -134,13 +134,26 @@ def is_dart_removal(
     current_baseline_bgr: np.ndarray,
     empty_baseline_bgr: np.ndarray,
     contour_mask: np.ndarray,
+    *,
+    use_exposure_norm: bool = True,
+    roi_mask: np.ndarray | None = None,
 ) -> bool:
     """Return True if the changed region returned closer to the empty board baseline."""
     region = contour_mask > 0
     if int(np.count_nonzero(region)) < 10:
         return False
-    dist_settled = float(cv2.absdiff(settled_bgr, empty_baseline_bgr).max(axis=2)[region].mean())
-    dist_current = float(cv2.absdiff(current_baseline_bgr, empty_baseline_bgr).max(axis=2)[region].mean())
+    settled = (
+        normalize_exposure_roi(settled_bgr, empty_baseline_bgr, roi_mask)
+        if use_exposure_norm
+        else settled_bgr
+    )
+    current = (
+        normalize_exposure_roi(current_baseline_bgr, empty_baseline_bgr, roi_mask)
+        if use_exposure_norm
+        else current_baseline_bgr
+    )
+    dist_settled = float(cv2.absdiff(settled, empty_baseline_bgr).max(axis=2)[region].mean())
+    dist_current = float(cv2.absdiff(current, empty_baseline_bgr).max(axis=2)[region].mean())
     return dist_current > 6.0 and dist_settled < dist_current * 0.72
 
 
@@ -408,10 +421,11 @@ class DartDetector:
         self.stop()
         camera_source.open()
         w, h = camera_source.actual_size()
+        stop_event = threading.Event()
         with self._lock:
             self._camera = camera_source
             self._camera_error = None
-            self._stop_event.clear()
+            self._stop_event = stop_event
             self._empty_baseline_bgr = None
             self._current_baseline_bgr = None
             self._current_baseline_half = None
@@ -426,24 +440,29 @@ class DartDetector:
         if self.on_geometry_change and w > 0 and h > 0:
             self.on_geometry_change(w, h, camera_source.index)
 
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._run,
-            args=(camera_source,),
+            args=(camera_source, stop_event),
             name="oche-detector",
             daemon=True,
         )
-        self._thread.start()
+        self._thread = thread
+        thread.start()
         if self.on_status_change:
             self.on_status_change(self.state, None)
 
     def stop(self) -> None:
-        self._stop_event.set()
+        with self._lock:
+            stop_event = self._stop_event
+        stop_event.set()
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=3.0)
-        self._thread = None
+        if self._thread is thread:
+            self._thread = None
         with self._lock:
-            self._camera = None
+            if self._stop_event is stop_event:
+                self._camera = None
 
     def set_error(self, message: str | None) -> None:
         with self._lock:
@@ -457,12 +476,12 @@ class DartDetector:
         gray = cv2.cvtColor(half, cv2.COLOR_BGR2GRAY)
         return cv2.GaussianBlur(gray, (5, 5), 0)
 
-    def _run(self, camera: CameraSource) -> None:
+    def _run(self, camera: CameraSource, stop_event: threading.Event) -> None:
         try:
-            while not self._stop_event.is_set():
+            while not stop_event.is_set():
                 ok, frame = camera.read()
                 if not ok or frame is None:
-                    if self._stop_event.wait(0.05):
+                    if stop_event.wait(0.05):
                         break
                     continue
 
@@ -505,7 +524,7 @@ class DartDetector:
 
                 # Yield gently on synthetic/fast feeds so we don't spin 100% CPU.
                 if camera.index == -1:
-                    self._stop_event.wait(0.03)
+                    stop_event.wait(0.03)
         finally:
             # Capture thread strictly owns camera.close() to prevent OpenCV C++ races.
             try:
@@ -568,7 +587,7 @@ class DartDetector:
             return None, None
 
         board = self._board
-        if board is not None and not board.is_calibrated:
+        if board is not None and (not board.is_calibrated or board.calibration_stale):
             return None, None
 
         if self._state == "IDLE":
@@ -693,7 +712,12 @@ class DartDetector:
                 cv2.drawContours(single_mask, [c], -1, 255, thickness=-1)
 
         if self._empty_baseline_bgr is not None and is_dart_removal(
-            settled_bgr, self._current_baseline_bgr, self._empty_baseline_bgr, single_mask
+            settled_bgr,
+            self._current_baseline_bgr,
+            self._empty_baseline_bgr,
+            single_mask,
+            use_exposure_norm=self.use_exposure_norm,
+            roi_mask=roi_mask,
         ):
             self._current_baseline_bgr = settled_bgr.copy()
             self._current_baseline_half = half_gray

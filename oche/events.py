@@ -50,12 +50,16 @@ class StateBroadcaster:
                 pass
 
     def publish(self, event_type: str, payload: Any) -> int:
+        if self._shutdown_event.is_set():
+            return 0
         with self._lock:
             self._seq += 1
             msg = {"seq": self._seq, "type": str(event_type), "payload": payload}
             subs = list(self._subscribers)
 
         for q in subs:
+            if self._shutdown_event.is_set():
+                return 0
             try:
                 q.put_nowait(msg)
             except queue.Full:
@@ -151,10 +155,10 @@ class SnapshotStore:
             self._previous_turn_ids.discard(key)
 
     def on_turn_committed(self, turn_dart_ids: list[int]) -> None:
-        """Retain the just-committed turn for 1-step undo and prune older turns."""
+        """Retain the just-committed turn for 1-step undo and prune all older/orphaned IDs."""
         with self._lock:
             keep_ids = {int(did) for did in turn_dart_ids if did is not None}
-            for old_id in self._previous_turn_ids:
+            for old_id in list(self._items.keys()):
                 if old_id not in keep_ids:
                     self._items.pop(old_id, None)
             self._previous_turn_ids = keep_ids

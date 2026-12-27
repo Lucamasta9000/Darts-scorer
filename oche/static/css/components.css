@@ -189,6 +189,7 @@
   padding: 48px 28px;
 }
 
+.empty-state h1,
 .empty-state h2 {
   font-size: 24px;
   font-weight: 700;
@@ -229,7 +230,8 @@
   border-right: none;
 }
 
-.scores-grid:not(.solo) .player-col:nth-last-child(-n+2) {
+.scores-grid:not(.solo) .player-col:last-child,
+.scores-grid:not(.solo) .player-col:nth-last-child(2):nth-child(odd) {
   border-bottom: none;
 }
 
@@ -617,22 +619,14 @@ button.dart-tile.filled:active { transform: scale(0.96); }
 .dot.red { background: var(--red); }
 
 .cam-dock {
-  position: absolute;
-  bottom: 14px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 4px;
-  border-radius: 999px;
-  background: var(--surface-glass);
-  -webkit-backdrop-filter: saturate(180%) blur(18px);
-  backdrop-filter: saturate(180%) blur(18px);
-  border: 1px solid var(--separator);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-  max-width: calc(100% - 20px);
-  overflow-x: auto;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--separator);
 }
 
 .dock-btn {

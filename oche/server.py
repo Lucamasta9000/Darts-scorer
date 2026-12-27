@@ -277,7 +277,7 @@ class AppContext:
             self.demo_mode = use_demo
             if isinstance(source, DemoCamera):
                 with self.state_lock:
-                    needs_cal = not self.board.is_calibrated or self.board.calibration_stale
+                    needs_cal = not self.board.is_calibrated
                     if needs_cal:
                         w, h = source.actual_size()
                         self.board.calibrate(
@@ -463,6 +463,10 @@ def create_app(
     def calibrate_page():
         return render_template("calibrate.html", demo_mode=ctx.demo_mode)
 
+    @app.route("/favicon.ico")
+    def favicon():
+        return Response(status=204)
+
     @app.route("/video_feed")
     def video_feed():
         if not ctx.detector.is_running:
@@ -568,20 +572,21 @@ def create_app(
         if not isinstance(players, list):
             return jsonify({"error": "'players' must be a list of names."}), 400
         try:
-            start_score = int(data.get("start_score", 501))
-            if isinstance(data.get("start_score", 501), bool):
-                raise ValueError("start_score must be an integer.")
+            raw_start = data.get("start_score", 501)
+            if isinstance(raw_start, bool) or (isinstance(raw_start, float) and not math.isfinite(raw_start)):
+                raise ValueError("start_score must be a finite integer.")
+            start_score = int(raw_start)
             double_out = bool(data.get("double_out", False))
             new_game = Game(players, start_score=start_score, double_out=double_out)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             return jsonify({"error": str(exc)}), 400
 
         with ctx.state_lock:
             ctx.game = new_game
             ctx.next_dart_id = 1
             ctx.user_paused = False
+            ctx.snapshots.clear()
             game_copy = Game.from_dict(new_game.to_dict())
-        ctx.snapshots.clear()
         save_game(game_copy, ctx.state_path)
         if ctx.demo_camera is not None:
             ctx.demo_camera.clear_darts()
@@ -633,8 +638,10 @@ def create_app(
         if raw_id is None or isinstance(raw_id, bool):
             return jsonify({"error": "Provide a valid integer dart 'id'."}), 400
         try:
+            if isinstance(raw_id, float) and not math.isfinite(raw_id):
+                raise ValueError("id must be finite.")
             dart_id = int(raw_id)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return jsonify({"error": "Provide a valid integer dart 'id'."}), 400
 
         new_px: float | None = None
@@ -644,16 +651,21 @@ def create_app(
 
         if "px" in data and "py" in data:
             try:
-                new_px = float(data["px"])
-                new_py = float(data["py"])
+                raw_px, raw_py = data["px"], data["py"]
+                if isinstance(raw_px, bool) or isinstance(raw_py, bool):
+                    raise ValueError("Coordinates must be numeric.")
+                new_px = float(raw_px)
+                new_py = float(raw_py)
                 if not (math.isfinite(new_px) and math.isfinite(new_py)):
                     raise ValueError("Coordinates must be finite.")
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, OverflowError) as exc:
                 return jsonify({"error": str(exc)}), 400
 
             with ctx.state_lock:
                 if not ctx.board.is_calibrated:
                     return jsonify({"error": "Board is not calibrated yet."}), 400
+                if ctx.board.calibration_stale:
+                    return jsonify({"error": "Calibration is stale — recalibrate before tapping a snapshot."}), 400
                 snap = ctx.snapshots.get(dart_id)
                 map_x, map_y = new_px, new_py
                 if snap is not None:
@@ -689,10 +701,12 @@ def create_app(
                 return jsonify({"error": "No game in progress."}), 400
             if not ctx.game.correct_dart(dart_id, new_dart):
                 return jsonify({"error": "That dart can no longer be edited."}), 400
+            for trunc_id in ctx.game.last_truncated_dart_ids:
+                ctx.snapshots.remove(trunc_id)
+            if new_px is not None and new_py is not None:
+                ctx.snapshots.update_point(dart_id, new_px, new_py)
             game_copy = Game.from_dict(ctx.game.to_dict())
 
-        if new_px is not None and new_py is not None:
-            ctx.snapshots.update_point(dart_id, new_px, new_py)
         save_game(game_copy, ctx.state_path)
         ctx.sync_detector_pause()
         payload = ctx.build_state_payload()
@@ -708,8 +722,10 @@ def create_app(
         if raw_id is None or isinstance(raw_id, bool):
             return jsonify({"error": "Provide a valid integer dart 'id'."}), 400
         try:
+            if isinstance(raw_id, float) and not math.isfinite(raw_id):
+                raise ValueError("id must be finite.")
             dart_id = int(raw_id)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return jsonify({"error": "Provide a valid integer dart 'id'."}), 400
 
         with ctx.state_lock:
@@ -717,9 +733,9 @@ def create_app(
                 return jsonify({"error": "No game in progress."}), 400
             if not ctx.game.delete_dart(dart_id):
                 return jsonify({"error": "That dart could not be found in the current visit."}), 400
+            ctx.snapshots.remove(dart_id)
             game_copy = Game.from_dict(ctx.game.to_dict())
 
-        ctx.snapshots.remove(dart_id)
         save_game(game_copy, ctx.state_path)
         ctx.sync_detector_pause()
         payload = ctx.build_state_payload()
@@ -732,9 +748,9 @@ def create_app(
             if ctx.game is None:
                 return jsonify({"error": "No game in progress."}), 400
             result = ctx.game.undo()
+            if result["removed_dart_id"] is not None:
+                ctx.snapshots.remove(result["removed_dart_id"])
             game_copy = Game.from_dict(ctx.game.to_dict())
-        if result["removed_dart_id"] is not None:
-            ctx.snapshots.remove(result["removed_dart_id"])
         save_game(game_copy, ctx.state_path)
         ctx.sync_detector_pause()
         payload = ctx.build_state_payload()
@@ -751,9 +767,8 @@ def create_app(
                 record, dart_ids = ctx.game.commit_turn()
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
+            ctx.snapshots.on_turn_committed(dart_ids)
             game_copy = Game.from_dict(ctx.game.to_dict())
-
-        ctx.snapshots.on_turn_committed(dart_ids)
         save_game(game_copy, ctx.state_path)
         if ctx.demo_camera is not None:
             ctx.demo_camera.clear_darts()
@@ -797,24 +812,44 @@ def create_app(
         if not isinstance(raw_points, list) or len(raw_points) != 4:
             return jsonify({"error": "Provide exactly 4 points: Top, Right, Bottom, Left."}), 400
         try:
-            pts = [(float(p["x"]), float(p["y"])) for p in raw_points]
-        except (KeyError, TypeError, ValueError):
-            return jsonify({"error": "Each point must have numeric 'x' and 'y' values."}), 400
+            pts = []
+            for p in raw_points:
+                rx, ry = p["x"], p["y"]
+                if isinstance(rx, bool) or isinstance(ry, bool):
+                    raise ValueError("Coordinates cannot be booleans.")
+                fx, fy = float(rx), float(ry)
+                if not (math.isfinite(fx) and math.isfinite(fy)):
+                    raise ValueError("Coordinates must be finite.")
+                pts.append((fx, fy))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return jsonify({"error": "Each point must have finite numeric 'x' and 'y' values."}), 400
 
         frame = ctx.detector.get_frame()
         if frame is not None:
             frame_size = (int(frame.shape[1]), int(frame.shape[0]))
         elif "width" in data and "height" in data:
             try:
-                frame_size = (int(data["width"]), int(data["height"]))
-            except (TypeError, ValueError):
+                rw, rh = data["width"], data["height"]
+                if isinstance(rw, bool) or isinstance(rh, bool):
+                    raise ValueError("Invalid dimensions.")
+                if (isinstance(rw, float) and not math.isfinite(rw)) or (
+                    isinstance(rh, float) and not math.isfinite(rh)
+                ):
+                    raise ValueError("Invalid dimensions.")
+                fw, fh = int(rw), int(rh)
+                if fw <= 0 or fh <= 0:
+                    raise ValueError("Dimensions must be positive.")
+                frame_size = (fw, fh)
+            except (TypeError, ValueError, OverflowError):
                 return jsonify({"error": "Invalid frame width/height."}), 400
         else:
             frame_size = (ctx.config.frame_width, ctx.config.frame_height)
 
+        active_cam = ctx.detector.active_camera
         with ctx.state_lock:
+            cam_idx = active_cam.index if active_cam is not None else ctx.config.camera_index
             try:
-                ctx.board.calibrate(pts, frame_size=frame_size, camera_index=ctx.config.camera_index)
+                ctx.board.calibrate(pts, frame_size=frame_size, camera_index=cam_idx)
             except CalibrationError as exc:
                 return jsonify({"error": str(exc)}), 400
             ctx._copy_board_into_config_locked()
@@ -843,8 +878,10 @@ def create_app(
         if raw_idx is None or isinstance(raw_idx, bool):
             return jsonify({"error": "Missing integer 'index'."}), 400
         try:
+            if isinstance(raw_idx, float) and not math.isfinite(raw_idx):
+                raise ValueError("index must be finite.")
             idx = int(raw_idx)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return jsonify({"error": "Camera 'index' must be an integer."}), 400
         if idx < -1 or idx > 64:
             return jsonify({"error": "Camera 'index' out of range."}), 400
@@ -876,6 +913,7 @@ def create_app(
             return err
 
         res_changed = False
+        active_cam = ctx.detector.active_camera
         with ctx.state_lock:
             merged = ctx.config.to_dict()
             for key in (
@@ -900,10 +938,11 @@ def create_app(
             )
             ctx.config = new_cfg
             if res_changed:
+                cam_idx = active_cam.index if active_cam is not None else new_cfg.camera_index
                 ctx.board.handle_frame_geometry_change(
                     new_cfg.frame_width,
                     new_cfg.frame_height,
-                    new_cfg.camera_index,
+                    cam_idx,
                 )
                 ctx._copy_board_into_config_locked()
             cfg_copy = AppConfig.from_dict(ctx.config.to_dict())
@@ -940,7 +979,15 @@ def create_app(
             if ctx.game.should_pause_camera():
                 return jsonify({"error": "Turn paused — pull darts or edit a slot first."}), 400
             if "px" in data and "py" in data:
-                px, py = float(data["px"]), float(data["py"])
+                try:
+                    raw_px, raw_py = data["px"], data["py"]
+                    if isinstance(raw_px, bool) or isinstance(raw_py, bool):
+                        raise ValueError("Coordinates must be numeric.")
+                    px, py = float(raw_px), float(raw_py)
+                    if not (math.isfinite(px) and math.isfinite(py)):
+                        raise ValueError("Coordinates must be finite.")
+                except (TypeError, ValueError, OverflowError) as exc:
+                    return jsonify({"error": str(exc)}), 400
             elif ctx.board.is_calibrated:
                 tx_mm, ty_mm = random.choice(_DEMO_TARGETS_MM)
                 px, py = ctx.board.mm_to_pixel(tx_mm, ty_mm)

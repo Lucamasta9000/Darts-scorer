@@ -166,14 +166,16 @@ def _optional_pos_int(value: Any) -> int | None:
     return num if num > 0 else None
 
 
-def _optional_nonneg_int(value: Any) -> int | None:
+def _optional_camera_index(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
     try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
         num = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return num if num >= 0 else None
+    return num if -1 <= num <= 64 else None
 
 
 @dataclass
@@ -204,7 +206,12 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppConfig":
-        camera_index = _clamp_int(data.get("camera_index"), 0, 0, 64)
+        raw_cam = data.get("camera_index")
+        parsed_cam = _optional_camera_index(raw_cam)
+        if parsed_cam is not None:
+            camera_index = parsed_cam
+        else:
+            camera_index = 64 if (isinstance(raw_cam, int) and not isinstance(raw_cam, bool) and raw_cam > 64) else 0
         frame_width = _clamp_int(data.get("frame_width"), 640, 320, 3840)
         frame_height = _clamp_int(data.get("frame_height"), 480, 240, 2160)
         homography = _valid_homography(data.get("homography"))
@@ -221,13 +228,13 @@ class AppConfig:
         elif is_v1:
             cal_width = _optional_pos_int(data.get("calibrated_width")) or frame_width
             cal_height = _optional_pos_int(data.get("calibrated_height")) or frame_height
-            cal_cam = _optional_nonneg_int(data.get("calibrated_camera_index"))
+            cal_cam = _optional_camera_index(data.get("calibrated_camera_index"))
             if cal_cam is None:
                 cal_cam = camera_index
         else:
             cal_width = _optional_pos_int(data.get("calibrated_width"))
             cal_height = _optional_pos_int(data.get("calibrated_height"))
-            cal_cam = _optional_nonneg_int(data.get("calibrated_camera_index"))
+            cal_cam = _optional_camera_index(data.get("calibrated_camera_index"))
 
         notice_raw = data.get("calibration_notice")
         notice = notice_raw if isinstance(notice_raw, str) and notice_raw else None
