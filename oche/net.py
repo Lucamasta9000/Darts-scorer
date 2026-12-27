@@ -15,12 +15,19 @@ def _is_usable_lan_ipv4(addr: str) -> bool:
     return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
 
 
+_RFC1918_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+
+
 def _is_rfc1918(addr: str) -> bool:
     try:
         ip = ipaddress.IPv4Address(addr)
     except ipaddress.AddressValueError:
         return False
-    return ip.is_private and not (ip.is_loopback or ip.is_link_local)
+    return any(ip in net for net in _RFC1918_NETS)
 
 
 def discover_lan_ip() -> str | None:

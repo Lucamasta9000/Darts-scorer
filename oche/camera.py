@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 import threading
 import time
@@ -25,6 +26,11 @@ from oche.board import (
 try:
     if hasattr(cv2, "utils") and hasattr(cv2.utils, "logging"):
         cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+except Exception:
+    pass
+
+try:
+    cv2.setNumThreads(min(2, os.cpu_count() or 2))
 except Exception:
     pass
 
@@ -101,6 +107,10 @@ class OpenCVCamera:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.requested_width)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.requested_height)
             try:
+                cap.set(cv2.CAP_PROP_FPS, 15)
+            except Exception:
+                pass
+            try:
                 cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             except Exception:
                 pass
@@ -161,7 +171,14 @@ class DemoCamera:
         self._lock = threading.Lock()
         self._darts: list[tuple[float, float, float, tuple[int, int, int]]] = []
         self._base_frame = self._render_base_board()
+        self._cached_frame: np.ndarray = self._base_frame.copy()
+        self._version: int = 0
         self._open = True
+
+    @property
+    def frame_version(self) -> int:
+        with self._lock:
+            return self._version
 
     @property
     def _scale(self) -> float:
@@ -283,6 +300,13 @@ class DemoCamera:
         cv2.fillPoly(frame, [flight], flight_color_bgr, cv2.LINE_AA)
         cv2.polylines(frame, [flight], True, (240, 240, 245), 1, cv2.LINE_AA)
 
+    def _rebuild_cached_frame_locked(self) -> None:
+        frame = self._base_frame.copy()
+        for tip_x, tip_y, ang, color in self._darts:
+            self._draw_dart(frame, tip_x, tip_y, ang, color)
+        self._cached_frame = frame
+        self._version += 1
+
     def inject_dart(
         self,
         px: float,
@@ -292,10 +316,12 @@ class DemoCamera:
     ) -> None:
         with self._lock:
             self._darts.append((float(px), float(py), float(angle_deg), flight_color_bgr))
+            self._rebuild_cached_frame_locked()
 
     def clear_darts(self) -> None:
         with self._lock:
             self._darts.clear()
+            self._rebuild_cached_frame_locked()
 
     def open(self) -> None:
         self._open = True
@@ -304,10 +330,7 @@ class DemoCamera:
         if not self._open:
             return False, None
         with self._lock:
-            frame = self._base_frame.copy()
-            for tip_x, tip_y, ang, color in self._darts:
-                self._draw_dart(frame, tip_x, tip_y, ang, color)
-        return True, frame
+            return True, self._cached_frame.copy()
 
     def actual_size(self) -> tuple[int, int]:
         return (self._width, self._height)

@@ -137,16 +137,29 @@ class DartBoard:
         self.calibration_stale: bool = False
         self.calibration_notice: str | None = None
         self._wireframe_cache: dict[int, dict[str, Any]] = {}
+        self._wireframe_json_cache: dict[int, dict[str, Any]] = {}
         self._roi_cache: dict[tuple[int, int, float], np.ndarray] = {}
+        self._roi_contours_cache: dict[tuple[int, int, float], list[np.ndarray]] = {}
+        self._radius_px_cache: float | None = None
+        self._geometry_version: int = 0
 
     @property
     def is_calibrated(self) -> bool:
         with self._lock:
             return self.homography is not None and self._h_inv is not None
 
+    @property
+    def geometry_version(self) -> int:
+        with self._lock:
+            return self._geometry_version
+
     def _invalidate_caches(self) -> None:
         self._wireframe_cache.clear()
+        self._wireframe_json_cache.clear()
         self._roi_cache.clear()
+        self._roi_contours_cache.clear()
+        self._radius_px_cache = None
+        self._geometry_version += 1
 
     def _set_homography(self, h: np.ndarray) -> None:
         h64 = np.asarray(h, dtype=np.float64)
@@ -240,7 +253,7 @@ class DartBoard:
     ) -> str:
         """React to camera switch or resolution change.
 
-        Returns one of: "uncalibrated", "unchanged", "rescaled", "invalidated".
+        Returns one of: "uncalibrated", "unchanged", "rescaled", "invalidated", "restored".
         """
         with self._lock:
             if not self.is_calibrated:
@@ -261,6 +274,11 @@ class DartBoard:
                 return "unchanged"
 
             if int(frame_w) == int(self.calibrated_width) and int(frame_h) == int(self.calibrated_height):
+                if self.calibration_stale:
+                    self.calibration_stale = False
+                    self.calibration_notice = None
+                    self._geometry_version += 1
+                    return "restored"
                 return "unchanged"
 
             old_ar = float(self.calibrated_width) / float(self.calibrated_height)
@@ -353,12 +371,16 @@ class DartBoard:
         with self._lock:
             if not self.is_calibrated:
                 return 170.0
+            if self._radius_px_cache is not None:
+                return self._radius_px_cache
             center = self.mm_to_pixel(0.0, 0.0)
             cardinals_mm = np.array(CALIBRATION_TARGETS_MM, dtype=np.float32)
             cardinals_px = self.mm_to_pixels_batch(cardinals_mm)
-        dists = [math.hypot(float(p[0]) - center[0], float(p[1]) - center[1]) for p in cardinals_px]
-        valid = [d for d in dists if math.isfinite(d) and d > 0.0]
-        return float(sum(valid) / len(valid)) if valid else 170.0
+            dists = [math.hypot(float(p[0]) - center[0], float(p[1]) - center[1]) for p in cardinals_px]
+            valid = [d for d in dists if math.isfinite(d) and d > 0.0]
+            radius = float(sum(valid) / len(valid)) if valid else 170.0
+            self._radius_px_cache = radius
+            return radius
 
     def wireframe_geometry(self, n: int = 72) -> dict[str, Any]:
         n_int = max(12, int(n))
@@ -400,6 +422,22 @@ class DartBoard:
             self._wireframe_cache[n_int] = result
             return result
 
+    def wireframe_json(self, n: int = 72) -> dict[str, Any]:
+        n_int = max(12, int(n))
+        with self._lock:
+            if not self.is_calibrated:
+                return {"rings": [], "spokes": []}
+            cached = self._wireframe_json_cache.get(n_int)
+            if cached is not None:
+                return cached
+            wf = self.wireframe_geometry(n_int)
+            payload = {
+                "rings": [[[int(p[0]), int(p[1])] for p in r] for r in wf["rings"]],
+                "spokes": [[[p0[0], p0[1]], [p1[0], p1[1]]] for p0, p1 in wf["spokes"]],
+            }
+            self._wireframe_json_cache[n_int] = payload
+            return payload
+
     def detection_roi_mask(
         self,
         frame_h: int,
@@ -430,6 +468,23 @@ class DartBoard:
             cv2.fillPoly(mask, [poly], 255)
             self._roi_cache[key] = mask
             return mask
+
+    def detection_roi_contours(
+        self,
+        frame_h: int,
+        frame_w: int,
+        scale: float = DETECTION_ROI_SCALE,
+    ) -> list[np.ndarray]:
+        key = (int(frame_h), int(frame_w), round(float(scale), 3))
+        with self._lock:
+            cached = self._roi_contours_cache.get(key)
+            if cached is not None:
+                return cached
+            mask = self.detection_roi_mask(frame_h, frame_w, scale)
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contours_list = list(contours)
+            self._roi_contours_cache[key] = contours_list
+            return contours_list
 
     def is_tip_in_scoring_neighborhood(self, px: float, py: float) -> bool:
         try:

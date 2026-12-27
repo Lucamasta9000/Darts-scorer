@@ -48,8 +48,12 @@ class FrameEncoderCache:
     def __init__(self, ctx: "AppContext") -> None:
         self._ctx = ctx
         self._lock = threading.Lock()
-        self._cache: dict[tuple[bool, bool], tuple[float, bytes]] = {}
+        self._cache: dict[tuple[bool, bool], tuple[float, tuple[Any, ...], bytes]] = {}
         self._viewers = 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
 
     def enter_viewer(self) -> bool:
         with self._lock:
@@ -62,33 +66,59 @@ class FrameEncoderCache:
         with self._lock:
             self._viewers = max(0, self._viewers - 1)
 
+    def _collect_markers(self, w: int, h: int) -> tuple[tuple[int, int, bool], ...]:
+        with self._ctx.state_lock:
+            game = self._ctx.game
+            if game is None or game.finished:
+                return ()
+            markers: list[tuple[int, int, bool]] = []
+            darts = game.current_turn_darts
+            last_idx = len(darts) - 1
+            for i, d in enumerate(darts):
+                if d.px is not None and d.py is not None:
+                    px, py = d.px, d.py
+                    if d.snap_w and d.snap_h and (d.snap_w != w or d.snap_h != h):
+                        px = px * (w / d.snap_w)
+                        py = py * (h / d.snap_h)
+                    markers.append((int(round(px)), int(round(py)), i == last_idx))
+            return tuple(markers)
+
     def get_jpeg(self, wireframe: bool, mask_mode: bool) -> bytes | None:
+        if not self._ctx.detector.is_running:
+            return None
+
         key = (bool(wireframe), bool(mask_mode))
-        min_interval = 0.20 if mask_mode else 0.066  # ~5 fps mask, ~15 fps live
+        min_interval = 0.25 if mask_mode else 0.10  # ~4 fps mask, ~10 fps live
         now = time.monotonic()
+
+        frame, frame_seq = self._ctx.detector.get_frame_with_seq()
+        if frame is None:
+            return None
+
+        h, w = frame.shape[:2]
+        markers = self._collect_markers(w, h)
+        cal_ver = self._ctx.board.geometry_version if (wireframe or mask_mode) else 0
+        mask_ver = self._ctx.detector.mask_seq if mask_mode else 0
+        sig: tuple[Any, ...] = (frame_seq, cal_ver, mask_ver, markers)
 
         with self._lock:
             cached = self._cache.get(key)
-            if cached is not None and (now - cached[0]) < min_interval:
-                return cached[1]
-
-        frame = self._ctx.detector.get_frame()
-        if frame is None:
-            return None
+            if cached is not None and (cached[1] == sig or (now - cached[0]) < min_interval):
+                return cached[2]
 
         overlay = frame.copy()
         if mask_mode:
             self._draw_vision_mask(overlay)
         if wireframe:
             self._draw_wireframe(overlay)
-        self._draw_dart_markers(overlay)
+        self._draw_dart_markers(overlay, markers)
 
-        ok, buf = cv2.imencode(".jpg", overlay, [cv2.IMWRITE_JPEG_QUALITY, 76])
+        ok, buf = cv2.imencode(".jpg", overlay, [cv2.IMWRITE_JPEG_QUALITY, 72])
         if not ok:
             return None
         jpg = buf.tobytes()
         with self._lock:
-            self._cache[key] = (now, jpg)
+            self._cache[key] = (now, sig, jpg)
         return jpg
 
     def _draw_wireframe(self, overlay: np.ndarray) -> None:
@@ -110,20 +140,23 @@ class FrameEncoderCache:
         with self._ctx.state_lock:
             is_cal = self._ctx.board.is_calibrated
             roi = self._ctx.board.detection_roi_mask(h, w, DETECTION_ROI_SCALE) if is_cal else None
+            roi_contours = (
+                self._ctx.board.detection_roi_contours(h, w, DETECTION_ROI_SCALE) if is_cal else None
+            )
         if roi is not None:
             outside = roi == 0
-            overlay[outside] = (overlay[outside].astype(np.float32) * 0.35).astype(np.uint8)
-            contours, _ = cv2.findContours(roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(overlay, contours, -1, (88, 209, 48), 2, cv2.LINE_AA)
+            overlay[outside] = ((overlay[outside].astype(np.uint16) * 90) >> 8).astype(np.uint8)
+            if roi_contours:
+                cv2.drawContours(overlay, roi_contours, -1, (88, 209, 48), 2, cv2.LINE_AA)
 
         dbg = self._ctx.detector.get_vision_debug_info()
         last_mask = dbg.get("last_mask")
         if last_mask is not None and last_mask.shape == (h, w):
             fg = last_mask > 0
             if np.any(fg):
-                tint = np.zeros_like(overlay)
-                tint[:, :] = (88, 209, 48)
-                overlay[fg] = cv2.addWeighted(overlay[fg], 0.45, tint[fg], 0.55, 0)
+                fg_px = overlay[fg].astype(np.uint16)
+                tint = np.array([88, 209, 48], dtype=np.uint16)
+                overlay[fg] = ((fg_px * 115 + tint * 141) >> 8).astype(np.uint8)
         tip = dbg.get("last_tip")
         tail = dbg.get("last_tail")
         if tip and tail:
@@ -133,21 +166,10 @@ class FrameEncoderCache:
             cv2.circle(overlay, p_tip, 6, (255, 132, 10), -1, cv2.LINE_AA)
             cv2.circle(overlay, p_tip, 7, (255, 255, 255), 1, cv2.LINE_AA)
 
-    def _draw_dart_markers(self, overlay: np.ndarray) -> None:
-        h, w = overlay.shape[:2]
-        with self._ctx.state_lock:
-            game = self._ctx.game
-            markers = []
-            if game is not None and not game.finished:
-                for i, d in enumerate(game.current_turn_darts):
-                    if d.px is not None and d.py is not None:
-                        px, py = d.px, d.py
-                        if d.snap_w and d.snap_h and (d.snap_w != w or d.snap_h != h):
-                            px = px * (w / d.snap_w)
-                            py = py * (h / d.snap_h)
-                        markers.append((px, py, i == len(game.current_turn_darts) - 1))
+    @staticmethod
+    def _draw_dart_markers(overlay: np.ndarray, markers: tuple[tuple[int, int, bool], ...]) -> None:
         for px, py, is_latest in markers:
-            p = (int(round(px)), int(round(py)))
+            p = (px, py)
             color = (88, 209, 48) if is_latest else (58, 69, 255)
             cv2.circle(overlay, p, 11, (255, 255, 255), 1, cv2.LINE_AA)
             cv2.circle(overlay, p, 9, color, 2, cv2.LINE_AA)
@@ -172,6 +194,12 @@ class AppContext:
 
         self.state_lock = threading.Lock()
         self.camera_lock = threading.Lock()
+        self._game_save_lock = threading.Lock()
+        self._config_save_lock = threading.Lock()
+        self._game_rev = 0
+        self._persisted_game_rev = 0
+        self._config_rev = 0
+        self._persisted_config_rev = 0
         self.shutdown_event = threading.Event()
         self.broadcaster = StateBroadcaster(shutdown_event=self.shutdown_event)
         self.snapshots = SnapshotStore()
@@ -205,6 +233,28 @@ class AppContext:
         # Ensure initial camera pause matches persisted game state.
         self.sync_detector_pause()
 
+    def _snapshot_game_locked(self) -> tuple[Game, int]:
+        self._game_rev += 1
+        return Game.from_dict(self.game.to_dict()), self._game_rev
+
+    def _save_game_rev(self, game_copy: Game, rev: int) -> None:
+        with self._game_save_lock:
+            if rev < self._persisted_game_rev:
+                return
+            save_game(game_copy, self.state_path)
+            self._persisted_game_rev = rev
+
+    def _snapshot_config_locked(self) -> tuple[AppConfig, int]:
+        self._config_rev += 1
+        return AppConfig.from_dict(self.config.to_dict()), self._config_rev
+
+    def _save_config_rev(self, cfg_copy: AppConfig, rev: int) -> None:
+        with self._config_save_lock:
+            if rev < self._persisted_config_rev:
+                return
+            save_config(cfg_copy, self.config_path)
+            self._persisted_config_rev = rev
+
     @staticmethod
     def _compute_next_dart_id(game: Game | None) -> int:
         if game is None:
@@ -225,14 +275,16 @@ class AppContext:
 
     def _on_geometry_change(self, frame_w: int, frame_h: int, cam_index: int) -> None:
         changed = False
+        cfg_copy: AppConfig | None = None
+        cfg_rev = 0
         with self.state_lock:
             res = self.board.handle_frame_geometry_change(frame_w, frame_h, cam_index)
-            if res in ("rescaled", "invalidated"):
+            if res in ("rescaled", "invalidated", "restored"):
                 self._copy_board_into_config_locked()
-                cfg_copy = AppConfig.from_dict(self.config.to_dict())
+                cfg_copy, cfg_rev = self._snapshot_config_locked()
                 changed = True
-        if changed:
-            save_config(cfg_copy, self.config_path)
+        if changed and cfg_copy is not None:
+            self._save_config_rev(cfg_copy, cfg_rev)
             self.broadcaster.publish("state", self.build_state_payload())
 
     def _copy_board_into_config_locked(self) -> None:
@@ -247,6 +299,7 @@ class AppContext:
 
     def start_camera(self, camera_override: CameraSource | None = None, *, is_demo: bool | None = None) -> str | None:
         with self.camera_lock:
+            self.encoder_cache.clear()
             use_demo = self.demo_mode if is_demo is None else bool(is_demo)
             source: CameraSource
             if camera_override is not None:
@@ -271,11 +324,14 @@ class AppContext:
                 self.detector.start(source)
             except RuntimeError as exc:
                 self.detector.stop()
+                self.encoder_cache.clear()
                 self.detector.set_error(str(exc))
                 return str(exc)
 
             self.demo_mode = use_demo
             if isinstance(source, DemoCamera):
+                cfg_copy: AppConfig | None = None
+                cfg_rev = 0
                 with self.state_lock:
                     needs_cal = not self.board.is_calibrated
                     if needs_cal:
@@ -286,11 +342,9 @@ class AppContext:
                             camera_index=-1,
                         )
                         self._copy_board_into_config_locked()
-                        cfg_copy = AppConfig.from_dict(self.config.to_dict())
-                    else:
-                        cfg_copy = None
+                        cfg_copy, cfg_rev = self._snapshot_config_locked()
                 if cfg_copy is not None:
-                    save_config(cfg_copy, self.config_path)
+                    self._save_config_rev(cfg_copy, cfg_rev)
 
             self.detector.request_resync(immediate=isinstance(source, DemoCamera))
             self.sync_detector_pause()
@@ -302,6 +356,7 @@ class AppContext:
         fh, fw = int(frame.shape[0]), int(frame.shape[1])
 
         game_copy: Game | None = None
+        game_rev = 0
         should_publish = False
 
         with self.state_lock:
@@ -329,24 +384,18 @@ class AppContext:
             self.game.add_dart(dart)
             if jpg is not None:
                 self.snapshots.put(dart_id, jpg, fw, fh, px, py)
-            game_copy = Game.from_dict(self.game.to_dict())
+            game_copy, game_rev = self._snapshot_game_locked()
             should_publish = True
 
         if game_copy is not None:
-            save_game(game_copy, self.state_path)
+            self._save_game_rev(game_copy, game_rev)
         self.sync_detector_pause()
         if should_publish:
             self.broadcaster.publish("state", self.build_state_payload())
 
     def _wireframe_payload(self) -> dict[str, Any]:
         with self.state_lock:
-            if not self.board.is_calibrated:
-                return {"rings": [], "spokes": []}
-            wf = self.board.wireframe_geometry()
-            return {
-                "rings": [[[int(p[0]), int(p[1])] for p in r] for r in wf["rings"]],
-                "spokes": [[[p0[0], p0[1]], [p1[0], p1[1]]] for p0, p1 in wf["spokes"]],
-            }
+            return self.board.wireframe_json()
 
     def settings_dict(self) -> dict[str, Any]:
         with self.state_lock:
@@ -400,6 +449,7 @@ class AppContext:
     def shutdown(self) -> None:
         self.broadcaster.shutdown()
         self.detector.stop()
+        self.encoder_cache.clear()
 
 
 def _parse_json_object() -> tuple[dict[str, Any] | None, Any]:
@@ -476,7 +526,7 @@ def create_app(
 
         wireframe = request.args.get("wireframe", "0") == "1"
         mask_mode = request.args.get("mask", "0") == "1"
-        interval = 0.20 if mask_mode else 0.066
+        interval = 0.25 if mask_mode else 0.10
 
         def generate():
             try:
@@ -586,8 +636,8 @@ def create_app(
             ctx.next_dart_id = 1
             ctx.user_paused = False
             ctx.snapshots.clear()
-            game_copy = Game.from_dict(new_game.to_dict())
-        save_game(game_copy, ctx.state_path)
+            game_copy, game_rev = ctx._snapshot_game_locked()
+        ctx._save_game_rev(game_copy, game_rev)
         if ctx.demo_camera is not None:
             ctx.demo_camera.clear_darts()
         ctx.detector.request_resync(immediate=ctx.demo_mode)
@@ -621,9 +671,9 @@ def create_app(
                 ctx.game.add_dart(dart)
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
-            game_copy = Game.from_dict(ctx.game.to_dict())
+            game_copy, game_rev = ctx._snapshot_game_locked()
 
-        save_game(game_copy, ctx.state_path)
+        ctx._save_game_rev(game_copy, game_rev)
         ctx.sync_detector_pause()
         payload = ctx.build_state_payload()
         ctx.broadcaster.publish("state", payload)
@@ -705,9 +755,9 @@ def create_app(
                 ctx.snapshots.remove(trunc_id)
             if new_px is not None and new_py is not None:
                 ctx.snapshots.update_point(dart_id, new_px, new_py)
-            game_copy = Game.from_dict(ctx.game.to_dict())
+            game_copy, game_rev = ctx._snapshot_game_locked()
 
-        save_game(game_copy, ctx.state_path)
+        ctx._save_game_rev(game_copy, game_rev)
         ctx.sync_detector_pause()
         payload = ctx.build_state_payload()
         ctx.broadcaster.publish("state", payload)
@@ -734,9 +784,9 @@ def create_app(
             if not ctx.game.delete_dart(dart_id):
                 return jsonify({"error": "That dart could not be found in the current visit."}), 400
             ctx.snapshots.remove(dart_id)
-            game_copy = Game.from_dict(ctx.game.to_dict())
+            game_copy, game_rev = ctx._snapshot_game_locked()
 
-        save_game(game_copy, ctx.state_path)
+        ctx._save_game_rev(game_copy, game_rev)
         ctx.sync_detector_pause()
         payload = ctx.build_state_payload()
         ctx.broadcaster.publish("state", payload)
@@ -750,8 +800,8 @@ def create_app(
             result = ctx.game.undo()
             if result["removed_dart_id"] is not None:
                 ctx.snapshots.remove(result["removed_dart_id"])
-            game_copy = Game.from_dict(ctx.game.to_dict())
-        save_game(game_copy, ctx.state_path)
+            game_copy, game_rev = ctx._snapshot_game_locked()
+        ctx._save_game_rev(game_copy, game_rev)
         ctx.sync_detector_pause()
         payload = ctx.build_state_payload()
         ctx.broadcaster.publish("state", payload)
@@ -768,8 +818,8 @@ def create_app(
             except ValueError as exc:
                 return jsonify({"error": str(exc)}), 400
             ctx.snapshots.on_turn_committed(dart_ids)
-            game_copy = Game.from_dict(ctx.game.to_dict())
-        save_game(game_copy, ctx.state_path)
+            game_copy, game_rev = ctx._snapshot_game_locked()
+        ctx._save_game_rev(game_copy, game_rev)
         if ctx.demo_camera is not None:
             ctx.demo_camera.clear_darts()
         if not game_copy.finished:
@@ -853,9 +903,9 @@ def create_app(
             except CalibrationError as exc:
                 return jsonify({"error": str(exc)}), 400
             ctx._copy_board_into_config_locked()
-            cfg_copy = AppConfig.from_dict(ctx.config.to_dict())
+            cfg_copy, cfg_rev = ctx._snapshot_config_locked()
 
-        save_config(cfg_copy, ctx.config_path)
+        ctx._save_config_rev(cfg_copy, cfg_rev)
         ctx.detector.request_resync(immediate=ctx.demo_mode)
         payload = ctx.build_state_payload()
         ctx.broadcaster.publish("state", payload)
@@ -888,8 +938,8 @@ def create_app(
 
         with ctx.state_lock:
             ctx.config.camera_index = idx
-            cfg_copy = AppConfig.from_dict(ctx.config.to_dict())
-        save_config(cfg_copy, ctx.config_path)
+            cfg_copy, cfg_rev = ctx._snapshot_config_locked()
+        ctx._save_config_rev(cfg_copy, cfg_rev)
 
         cam_err = ctx.start_camera(is_demo=(idx == -1))
         payload = ctx.build_state_payload()
@@ -912,25 +962,45 @@ def create_app(
         if err:
             return err
 
+        int_keys = (
+            "frame_width",
+            "frame_height",
+            "motion_threshold",
+            "settle_ms",
+            "settle_frames",
+        )
+        bool_keys = (
+            "use_color_diff",
+            "use_exposure_norm",
+            "use_roi_mask",
+            "use_pca_tip",
+            "use_shadow_filter",
+            "wireframe_overlay",
+        )
+        validated: dict[str, Any] = {}
+        for key in int_keys:
+            if key in data:
+                raw_val = data[key]
+                if isinstance(raw_val, bool):
+                    return jsonify({"error": f"'{key}' must be an integer."}), 400
+                try:
+                    if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                        raise ValueError("not finite")
+                    validated[key] = int(raw_val)
+                except (TypeError, ValueError, OverflowError):
+                    return jsonify({"error": f"'{key}' must be a finite integer."}), 400
+        for key in bool_keys:
+            if key in data:
+                raw_val = data[key]
+                if not isinstance(raw_val, bool):
+                    return jsonify({"error": f"'{key}' must be a boolean."}), 400
+                validated[key] = raw_val
+
         res_changed = False
         active_cam = ctx.detector.active_camera
         with ctx.state_lock:
             merged = ctx.config.to_dict()
-            for key in (
-                "frame_width",
-                "frame_height",
-                "motion_threshold",
-                "settle_ms",
-                "settle_frames",
-                "use_color_diff",
-                "use_exposure_norm",
-                "use_roi_mask",
-                "use_pca_tip",
-                "use_shadow_filter",
-                "wireframe_overlay",
-            ):
-                if key in data:
-                    merged[key] = data[key]
+            merged.update(validated)
             new_cfg = AppConfig.from_dict(merged)
             res_changed = (
                 new_cfg.frame_width != ctx.config.frame_width
@@ -945,7 +1015,7 @@ def create_app(
                     cam_idx,
                 )
                 ctx._copy_board_into_config_locked()
-            cfg_copy = AppConfig.from_dict(ctx.config.to_dict())
+            cfg_copy, cfg_rev = ctx._snapshot_config_locked()
 
         ctx.detector.update_settings(
             motion_threshold=cfg_copy.motion_threshold,
@@ -957,7 +1027,7 @@ def create_app(
             use_pca_tip=cfg_copy.use_pca_tip,
             use_shadow_filter=cfg_copy.use_shadow_filter,
         )
-        save_config(cfg_copy, ctx.config_path)
+        ctx._save_config_rev(cfg_copy, cfg_rev)
 
         if res_changed and ctx.detector.is_running:
             ctx.start_camera()

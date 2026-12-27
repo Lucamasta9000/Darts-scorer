@@ -203,3 +203,125 @@ def test_demo_throw_rejects_non_finite_coordinates(tmp_path: Path):
         assert client.post("/api/demo/throw", json={"px": float("nan"), "py": 10}).status_code == 400
     finally:
         ctx.shutdown()
+
+
+def test_geometry_change_roundtrip_restores_calibration_stale():
+    board = DartBoard()
+    pts = [[320, 70], [490, 240], [320, 410], [150, 240]]
+    board.calibrate(pts, frame_size=(640, 480), camera_index=0)
+    assert board.handle_frame_geometry_change(1280, 720, 0) == "invalidated"
+    assert board.calibration_stale is True
+    assert board.handle_frame_geometry_change(640, 480, 0) == "restored"
+    assert board.calibration_stale is False
+    assert board.calibration_notice is None
+
+
+def test_frame_encoder_cache_stopped_returns_none_and_reuses_unchanged_jpeg(tmp_path: Path):
+    app = create_app(
+        config_path=tmp_path / "config.json",
+        state_path=tmp_path / "game_state.json",
+        demo=True,
+        start_camera=True,
+    )
+    ctx = app.extensions["oche"]
+    try:
+        deadline = time.monotonic() + 2.0
+        while (
+            (ctx.detector.get_frame() is None or ctx.detector._current_baseline_bgr is None or ctx.detector.state != "IDLE")
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        jpg1 = ctx.encoder_cache.get_jpeg(wireframe=True, mask_mode=False)
+        assert jpg1 is not None and len(jpg1) > 100
+        # Wait past min_interval (0.10s) with no new frame_seq -> exact same cached bytes object!
+        time.sleep(0.12)
+        jpg2 = ctx.encoder_cache.get_jpeg(wireframe=True, mask_mode=False)
+        assert jpg2 is jpg1
+        ctx.detector.stop()
+        assert ctx.encoder_cache.get_jpeg(wireframe=True, mask_mode=False) is None
+    finally:
+        ctx.shutdown()
+
+
+def test_color_aware_idle_trigger_catches_isoluminant_colored_dart():
+    # Base green (Y ≈ 75) and isoluminant blue dart (Y ≈ 75)
+    base = np.full((240, 240, 3), (0, 128, 0), dtype=np.uint8)
+    dart = base.copy()
+    cv2.line(dart, (90, 100), (150, 100), (255, 77, 0), 8)
+
+    det = DartDetector(motion_threshold=22, settle_ms=100, settle_frames=2, use_color_diff=True)
+    half_base = det._to_half_gray(base)
+    half_dart = det._to_half_gray(dart)
+    with det._lock:
+        det._empty_baseline_bgr = base.copy()
+        det._set_current_baseline_locked(base, half_base)
+        det._recent_half_gray.append(half_base)
+        triggered = False
+        t = 1.0
+        for _ in range(4):
+            det._step_locked(dart, half_dart, t)
+            t += 0.05
+            if det._state == "SETTLING":
+                triggered = True
+                break
+        assert triggered is True
+
+
+def test_settled_buffer_updates_maxlen_dynamically_capped_at_5():
+    det = DartDetector(settle_frames=3)
+    assert det._settled_buffer.maxlen == 3
+    det.update_settings(settle_frames=5)
+    assert det._settled_buffer.maxlen == 5
+    det.update_settings(settle_frames=12)
+    assert det._settled_buffer.maxlen == 5
+    det.update_settings(settle_frames=2)
+    assert det._settled_buffer.maxlen == 2
+
+
+def test_api_settings_rejects_invalid_field_types_with_400(tmp_path: Path):
+    app = create_app(
+        config_path=tmp_path / "config.json",
+        state_path=tmp_path / "game_state.json",
+        start_camera=False,
+    )
+    client = app.test_client()
+    assert client.post("/api/settings", json={"motion_threshold": "fast"}).status_code == 400
+    assert client.post("/api/settings", json={"use_color_diff": "yes"}).status_code == 400
+    assert client.post("/api/settings", json={"settle_ms": True}).status_code == 400
+    assert client.post("/api/settings", json={"motion_threshold": float("nan")}).status_code == 400
+    # Valid out-of-range int still clamps cleanly
+    ok = client.post("/api/settings", json={"motion_threshold": 999})
+    assert ok.status_code == 200
+    assert ok.get_json()["settings"]["motion_threshold"] == 80
+
+
+def test_is_rfc1918_exact_ranges():
+    from oche.net import _is_rfc1918
+
+    assert _is_rfc1918("10.0.0.1") is True
+    assert _is_rfc1918("172.16.5.4") is True
+    assert _is_rfc1918("192.168.1.42") is True
+    assert _is_rfc1918("100.64.0.1") is False  # CGNAT
+    assert _is_rfc1918("192.0.2.1") is False   # TEST-NET-1
+    assert _is_rfc1918("127.0.0.1") is False
+    assert _is_rfc1918("not-an-ip") is False
+
+
+def test_save_game_rev_skips_stale_revision(tmp_path: Path):
+    from oche.game import Game, load_game
+
+    app = create_app(
+        config_path=tmp_path / "config.json",
+        state_path=tmp_path / "game_state.json",
+        start_camera=False,
+    )
+    ctx = app.extensions["oche"]
+    g_old = Game(["Old"], start_score=301)
+    g_new = Game(["New"], start_score=501)
+    ctx._save_game_rev(g_new, rev=2)
+    ctx._save_game_rev(g_old, rev=1)
+    loaded = load_game(tmp_path / "game_state.json")
+    assert loaded is not None
+    assert loaded.player_names == ["New"]
+    assert loaded.start_score == 501
+

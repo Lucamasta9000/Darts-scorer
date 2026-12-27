@@ -34,6 +34,9 @@ const state = {
   keypadOpen: true,
   mobileCamOpen: false,
   inFlight: false,
+  dartQueue: [],
+  dartFlushing: false,
+  lastHistoryKey: "",
   prevDartCount: 0,
   prevStatus: null,
   prevScores: [],
@@ -41,6 +44,38 @@ const state = {
 };
 
 const isNarrow = () => window.matchMedia("(max-width: 940px)").matches;
+
+async function flushDartQueue() {
+  if (state.dartFlushing || state.inFlight) return;
+  if (!state.dartQueue.length) return;
+  state.dartFlushing = true;
+  state.inFlight = true;
+  try {
+    while (state.dartQueue.length) {
+      const payload = state.dartQueue.shift();
+      try {
+        const res = await postJSON("/api/manual_dart", payload);
+        if (res && res.state) {
+          applyState(res.state);
+        }
+      } catch (err) {
+        state.dartQueue.length = 0;
+        showToast(err.message || "Action failed");
+        break;
+      }
+    }
+  } finally {
+    state.inFlight = false;
+    state.dartFlushing = false;
+  }
+}
+
+function enqueueManualDart(payload) {
+  if (state.dartQueue.length >= 3) return;
+  state.dartQueue.push(payload);
+  setMult(1);
+  flushDartQueue();
+}
 
 async function runAction(fn, { quiet = false } = {}) {
   if (state.inFlight) return;
@@ -55,6 +90,9 @@ async function runAction(fn, { quiet = false } = {}) {
     if (!quiet) showToast(err.message || "Action failed");
   } finally {
     state.inFlight = false;
+    if (state.dartQueue.length) {
+      flushDartQueue();
+    }
   }
 }
 
@@ -418,61 +456,63 @@ function applyState(data) {
     }
   }
 
-  // Scoreboard Grid (1..8 players)
-  const pGrid = document.getElementById("players-grid");
-  const tvGrid = document.getElementById("tv-scores-grid");
+  // Scoreboard Grid (1..8 players) — only update the active view to save Pi/mobile CPU
   const pCount = g.players.length;
-  pGrid.className = `scores-grid${pCount === 1 ? " solo" : ""}${pCount > 2 ? " many" : ""}`;
-  tvGrid.className = `tv-scores${pCount === 1 ? " solo" : ""}`;
-
-  pGrid.innerHTML = g.players
-    .map((p, idx) => {
-      const isActive = idx === g.current_player_idx && !g.finished;
-      const isBust = isActive && g.turn_status === "bust";
-      const pill = p.won
-        ? '<span class="state-pill">Winner</span>'
-        : isActive
-          ? `<span class="state-pill${isBust ? " bust" : ""}">${isBust ? "Bust" : g.turn_status === "win" ? "Checkout" : "Throwing"}</span>`
-          : "";
-      const changed = state.prevScores[idx] !== undefined && state.prevScores[idx] !== p.display_score;
-      return `<div class="player-col${isActive ? " active" : ""}${isBust ? " bust-state" : ""}">
-        <div class="player-top">
-          <span class="player-name">${escapeHtml(p.name)}</span>
-          ${pill}
-        </div>
-        <div class="score-num${changed ? " pop" : ""}">${p.display_score}</div>
-        <div class="player-meta">
-          <span>${Number(p.average).toFixed(1)} avg</span>
-          <span>${p.darts_thrown} darts</span>
-          <span>${p.best_visit} best</span>
-        </div>
-      </div>`;
-    })
-    .join("");
-
-  tvGrid.innerHTML = g.players
-    .map((p, idx) => {
-      const isActive = idx === g.current_player_idx && !g.finished;
-      const isBust = isActive && g.turn_status === "bust";
-      const pill = p.won
-        ? '<span class="state-pill" style="font-size:14px; padding:5px 14px;">Winner</span>'
-        : isActive
-          ? `<span class="state-pill${isBust ? " bust" : ""}" style="font-size:14px; padding:5px 14px;">${isBust ? "Bust" : g.turn_status === "win" ? "Checkout" : "Throwing"}</span>`
-          : "";
-      return `<div class="tv-card${isActive ? " active" : ""}">
-        <div class="tv-card-top">
-          <span class="tv-name">${escapeHtml(p.name)}</span>
-          ${pill}
-        </div>
-        <div class="tv-num">${p.display_score}</div>
-        <div class="tv-stats">
-          <span>${Number(p.average).toFixed(1)} avg</span>
-          <span>${p.darts_thrown} darts</span>
-          <span>${p.best_visit} best</span>
-        </div>
-      </div>`;
-    })
-    .join("");
+  const isTv = state.viewMode === "tv";
+  if (!isTv) {
+    const pGrid = document.getElementById("players-grid");
+    pGrid.className = `scores-grid${pCount === 1 ? " solo" : ""}${pCount > 2 ? " many" : ""}`;
+    pGrid.innerHTML = g.players
+      .map((p, idx) => {
+        const isActive = idx === g.current_player_idx && !g.finished;
+        const isBust = isActive && g.turn_status === "bust";
+        const pill = p.won
+          ? '<span class="state-pill">Winner</span>'
+          : isActive
+            ? `<span class="state-pill${isBust ? " bust" : ""}">${isBust ? "Bust" : g.turn_status === "win" ? "Checkout" : "Throwing"}</span>`
+            : "";
+        const changed = state.prevScores[idx] !== undefined && state.prevScores[idx] !== p.display_score;
+        return `<div class="player-col${isActive ? " active" : ""}${isBust ? " bust-state" : ""}">
+          <div class="player-top">
+            <span class="player-name">${escapeHtml(p.name)}</span>
+            ${pill}
+          </div>
+          <div class="score-num${changed ? " pop" : ""}">${p.display_score}</div>
+          <div class="player-meta">
+            <span>${Number(p.average).toFixed(1)} avg</span>
+            <span>${p.darts_thrown} darts</span>
+            <span>${p.best_visit} best</span>
+          </div>
+        </div>`;
+      })
+      .join("");
+  } else {
+    const tvGrid = document.getElementById("tv-scores-grid");
+    tvGrid.className = `tv-scores${pCount === 1 ? " solo" : ""}`;
+    tvGrid.innerHTML = g.players
+      .map((p, idx) => {
+        const isActive = idx === g.current_player_idx && !g.finished;
+        const isBust = isActive && g.turn_status === "bust";
+        const pill = p.won
+          ? '<span class="state-pill" style="font-size:14px; padding:5px 14px;">Winner</span>'
+          : isActive
+            ? `<span class="state-pill${isBust ? " bust" : ""}" style="font-size:14px; padding:5px 14px;">${isBust ? "Bust" : g.turn_status === "win" ? "Checkout" : "Throwing"}</span>`
+            : "";
+        return `<div class="tv-card${isActive ? " active" : ""}">
+          <div class="tv-card-top">
+            <span class="tv-name">${escapeHtml(p.name)}</span>
+            ${pill}
+          </div>
+          <div class="tv-num">${p.display_score}</div>
+          <div class="tv-stats">
+            <span>${Number(p.average).toFixed(1)} avg</span>
+            <span>${p.darts_thrown} darts</span>
+            <span>${p.best_visit} best</span>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
 
   // Checkout Row
   const coCollapse = document.getElementById("checkout-collapse");
@@ -482,88 +522,100 @@ function applyState(data) {
   const tvCoChips = document.getElementById("tv-checkout-chips");
 
   if (!g.finished && g.checkout && g.checkout.length) {
-    coCollapse.classList.remove("collapsed");
-    coCaption.textContent = g.checkout_next_turn ? "Next visit checkout" : "Checkout";
-    coChips.innerHTML = g.checkout.map((c) => `<span class="chip">${escapeHtml(displayCode(c))}</span>`).join("");
-    tvCoLabel.textContent = g.checkout_next_turn ? "Next visit checkout" : "Checkout";
-    tvCoChips.innerHTML = g.checkout.map((c) => `<span class="tv-chip">${escapeHtml(displayCode(c))}</span>`).join("");
-  } else {
-    coCollapse.classList.add("collapsed");
-    tvCoLabel.textContent = g.finished ? "Match complete" : "Remaining";
-    tvCoChips.innerHTML = `<span style="font-size:20px; color:var(--ink-2); font-weight:500;">${
-      g.finished ? escapeHtml(`${g.winner} won`) : "No finish available"
-    }</span>`;
-  }
-
-  // Winner Panel vs Active Turn Controls
-  const winnerPanel = document.getElementById("winner-panel");
-  const turnControls = document.getElementById("active-turn-controls");
-  if (g.finished) {
-    winnerPanel.classList.remove("is-hidden");
-    turnControls.classList.add("is-hidden");
-    document.getElementById("winner-title").textContent = `${g.winner} wins`;
-    const wp = g.players[g.winner_idx] || g.players[0];
-    document.getElementById("winner-sub").textContent = `${Number(wp.average).toFixed(1)} avg in ${wp.darts_thrown} darts`;
-  } else {
-    winnerPanel.classList.add("is-hidden");
-    turnControls.classList.remove("is-hidden");
-
-    renderTurnTiles(document.getElementById("turn-grid"), g, { interactive: true, animateNewIdx });
-    const note = document.getElementById("turn-note");
-    const nextBtn = document.getElementById("next-turn-btn");
-    const undoBtn = document.getElementById("undo-btn");
-
-    note.className = "turn-note";
-    nextBtn.className = "btn primary lg";
-    undoBtn.disabled = !g.can_undo;
-
-    const activePlayer = g.players[g.current_player_idx];
-    if (g.turn_status === "bust") {
-      note.classList.add("bust");
-      note.textContent = `Score stays at ${activePlayer.score}. Tap any dart to fix it, or confirm bust.`;
-      nextBtn.className = "btn danger lg";
-      nextBtn.textContent = "Confirm bust";
-    } else if (g.turn_status === "win") {
-      note.classList.add("win");
-      const last = g.current_turn_darts[g.current_turn_darts.length - 1];
-      note.textContent = `${activePlayer.name} finished on ${last ? displayCode(last.code) : "checkout"}. Tap any dart to edit, or confirm win.`;
-      nextBtn.textContent = "Confirm win";
-    } else if (g.turn_status === "review") {
-      note.textContent = "Pull darts to advance, or tap any dart to edit.";
-      nextBtn.textContent = "Next turn";
+    if (!isTv) {
+      coCollapse.classList.remove("collapsed");
+      coCaption.textContent = g.checkout_next_turn ? "Next visit checkout" : "Checkout";
+      coChips.innerHTML = g.checkout.map((c) => `<span class="chip">${escapeHtml(displayCode(c))}</span>`).join("");
     } else {
-      note.textContent = "";
-      nextBtn.textContent = "Next turn";
+      tvCoLabel.textContent = g.checkout_next_turn ? "Next visit checkout" : "Checkout";
+      tvCoChips.innerHTML = g.checkout.map((c) => `<span class="tv-chip">${escapeHtml(displayCode(c))}</span>`).join("");
+    }
+  } else {
+    if (!isTv) {
+      coCollapse.classList.add("collapsed");
+    } else {
+      tvCoLabel.textContent = g.finished ? "Match complete" : "Remaining";
+      tvCoChips.innerHTML = `<span style="font-size:20px; color:var(--ink-2); font-weight:500;">${
+        g.finished ? escapeHtml(`${g.winner} won`) : "No finish available"
+      }</span>`;
     }
   }
 
-  // TV bottom visit
-  const tvVisitLabel = document.getElementById("tv-visit-label");
-  if (tvVisitLabel) {
-    const active = g.players[g.current_player_idx];
-    tvVisitLabel.textContent = g.finished ? `${g.winner} finished the leg` : `${active.name}'s visit`;
-  }
-  renderTurnTiles(document.getElementById("tv-turn-grid"), g, { interactive: false });
+  // Winner Panel vs Active Turn Controls
+  if (!isTv) {
+    const winnerPanel = document.getElementById("winner-panel");
+    const turnControls = document.getElementById("active-turn-controls");
+    if (g.finished) {
+      winnerPanel.classList.remove("is-hidden");
+      turnControls.classList.add("is-hidden");
+      document.getElementById("winner-title").textContent = `${g.winner} wins`;
+      const wp = g.players[g.winner_idx] || g.players[0];
+      document.getElementById("winner-sub").textContent = `${Number(wp.average).toFixed(1)} avg in ${wp.darts_thrown} darts`;
+    } else {
+      winnerPanel.classList.add("is-hidden");
+      turnControls.classList.remove("is-hidden");
 
-  // Recent visits
-  const histEl = document.getElementById("history-list");
-  if (!g.recent_visits || !g.recent_visits.length) {
-    histEl.innerHTML = '<div class="visit-row" style="grid-template-columns:1fr; color:var(--ink-2);">No completed visits yet.</div>';
+      renderTurnTiles(document.getElementById("turn-grid"), g, { interactive: true, animateNewIdx });
+      const note = document.getElementById("turn-note");
+      const nextBtn = document.getElementById("next-turn-btn");
+      const undoBtn = document.getElementById("undo-btn");
+
+      note.className = "turn-note";
+      nextBtn.className = "btn primary lg";
+      undoBtn.disabled = !g.can_undo;
+
+      const activePlayer = g.players[g.current_player_idx];
+      if (g.turn_status === "bust") {
+        note.classList.add("bust");
+        note.textContent = `Score stays at ${activePlayer.score}. Tap any dart to fix it, or confirm bust.`;
+        nextBtn.className = "btn danger lg";
+        nextBtn.textContent = "Confirm bust";
+      } else if (g.turn_status === "win") {
+        note.classList.add("win");
+        const last = g.current_turn_darts[g.current_turn_darts.length - 1];
+        note.textContent = `${activePlayer.name} finished on ${last ? displayCode(last.code) : "checkout"}. Tap any dart to edit, or confirm win.`;
+        nextBtn.textContent = "Confirm win";
+      } else if (g.turn_status === "review") {
+        note.textContent = "Pull darts to advance, or tap any dart to edit.";
+        nextBtn.textContent = "Next turn";
+      } else {
+        note.textContent = "";
+        nextBtn.textContent = "Next turn";
+      }
+    }
+
+    // Recent visits (memoized so unchanged visit history skips innerHTML rebuild)
+    const histKey = JSON.stringify(g.recent_visits || []);
+    if (histKey !== state.lastHistoryKey) {
+      state.lastHistoryKey = histKey;
+      const histEl = document.getElementById("history-list");
+      if (!g.recent_visits || !g.recent_visits.length) {
+        histEl.innerHTML = '<div class="visit-row" style="grid-template-columns:1fr; color:var(--ink-2);">No completed visits yet.</div>';
+      } else {
+        histEl.innerHTML = g.recent_visits
+          .map((v) => {
+            const dartsHtml = v.skipped
+              ? "<span>Skipped</span>"
+              : v.darts.map((c) => `<span>${escapeHtml(displayCode(c))}</span>`).join("");
+            const scoreCls = v.busted ? " bust" : v.won ? " win" : "";
+            const scoreLabel = v.busted ? "Bust" : v.won ? `${v.total} win` : String(v.total);
+            return `<div class="visit-row">
+              <span class="visit-who">${escapeHtml(v.name)}</span>
+              <span class="visit-darts">${dartsHtml}</span>
+              <span class="visit-score${scoreCls}">${escapeHtml(scoreLabel)}</span>
+            </div>`;
+          })
+          .join("");
+      }
+    }
   } else {
-    histEl.innerHTML = g.recent_visits
-      .map((v) => {
-        const dartsHtml = v.skipped
-          ? "<span>Skipped</span>"
-          : v.darts.map((c) => `<span>${escapeHtml(displayCode(c))}</span>`).join("");
-        const scoreCls = v.busted ? " bust" : v.won ? " win" : "";
-        const scoreLabel = v.busted ? "Bust" : v.won ? `${v.total} win` : String(v.total);
-        return `<div class="visit-row">
-          <span class="visit-who">${escapeHtml(v.name)}</span>
-          <span class="visit-darts">${dartsHtml}</span>
-          <span class="visit-score${scoreCls}">${escapeHtml(scoreLabel)}</span>
-        </div>`;
-      })
-      .join("");
+    // TV bottom visit
+    const tvVisitLabel = document.getElementById("tv-visit-label");
+    if (tvVisitLabel) {
+      const active = g.players[g.current_player_idx];
+      tvVisitLabel.textContent = g.finished ? `${g.winner} finished the leg` : `${active.name}'s visit`;
+    }
+    renderTurnTiles(document.getElementById("tv-turn-grid"), g, { interactive: false });
   }
 
   state.prevDartCount = newDartCount;

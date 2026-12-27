@@ -27,37 +27,51 @@ def normalize_exposure_roi(
     if frame_bgr.shape != baseline_bgr.shape:
         return frame_bgr
 
-    diff_max = cv2.absdiff(frame_bgr, baseline_bgr).max(axis=2)
-    if roi_mask is not None and roi_mask.shape == diff_max.shape:
-        valid = roi_mask > 0
+    step = 2 if (frame_bgr.shape[0] >= 240 and frame_bgr.shape[1] >= 240) else 1
+    f_sub = frame_bgr[::step, ::step]
+    b_sub = baseline_bgr[::step, ::step]
+    diff_max = cv2.absdiff(f_sub, b_sub).max(axis=2)
+
+    if roi_mask is not None and roi_mask.shape == frame_bgr.shape[:2]:
+        valid = roi_mask[::step, ::step] > 0
     else:
         valid = np.ones(diff_max.shape, dtype=bool)
 
+    min_valid = 50 if step == 2 else 200
+    min_stable = 25 if step == 2 else 100
+    min_usable = 15 if step == 2 else 60
+
     valid_diffs = diff_max[valid]
-    if valid_diffs.size < 200:
+    if valid_diffs.size < min_valid:
         return frame_bgr
 
     # Exclude the top 15% highest-diff pixels so a newly landed dart does not skew gain.
     cutoff = float(np.percentile(valid_diffs, 85))
     stable = valid & (diff_max <= cutoff)
-    if int(np.count_nonzero(stable)) < 100:
+    if int(np.count_nonzero(stable)) < min_stable:
         stable = valid
 
-    out = frame_bgr.astype(np.float32)
-    base_f = baseline_bgr.astype(np.float32)
+    ramp = np.arange(256, dtype=np.float32)
+    lut = np.empty((1, 256, 3), dtype=np.uint8)
+    changed = False
     for ch in range(3):
-        curr_vals = out[:, :, ch][stable]
-        base_vals = base_f[:, :, ch][stable]
+        curr_vals = f_sub[:, :, ch][stable].astype(np.float32)
+        base_vals = b_sub[:, :, ch][stable].astype(np.float32)
         # Ignore clipped/black pixels to avoid wild ratio spikes.
         usable = (curr_vals > 12.0) & (base_vals > 12.0) & (curr_vals < 245.0) & (base_vals < 245.0)
-        if int(np.count_nonzero(usable)) < 60:
+        if int(np.count_nonzero(usable)) < min_usable:
+            lut[0, :, ch] = ramp.astype(np.uint8)
             continue
         ratios = base_vals[usable] / curr_vals[usable]
         gain = float(np.median(ratios))
         gain = max(0.7, min(1.4, gain))
-        out[:, :, ch] = out[:, :, ch] * gain
+        if abs(gain - 1.0) > 0.004:
+            changed = True
+        lut[0, :, ch] = np.clip(ramp * gain, 0.0, 255.0).astype(np.uint8)
 
-    return np.clip(out, 0.0, 255.0).astype(np.uint8)
+    if not changed:
+        return frame_bgr
+    return cv2.LUT(frame_bgr, lut)
 
 
 def _shadow_mask(curr_bgr: np.ndarray, base_bgr: np.ndarray) -> np.ndarray:
@@ -109,13 +123,24 @@ def compute_color_diff_mask(
         diff = cv2.absdiff(g_curr, g_base)
 
     _, mask = cv2.threshold(diff, max(1, int(threshold)), 255, cv2.THRESH_BINARY)
-
-    if use_shadow_filter:
-        is_shadow = _shadow_mask(curr, baseline_bgr)
-        mask[is_shadow] = 0
-
     if roi_mask is not None and roi_mask.shape == mask.shape:
         mask = cv2.bitwise_and(mask, roi_mask)
+    if not np.any(mask):
+        return mask
+
+    if use_shadow_filter:
+        bx, by, bw, bh = cv2.boundingRect(mask)
+        if bw > 0 and bh > 0:
+            mh, mw = mask.shape
+            x0 = max(0, bx - 2)
+            y0 = max(0, by - 2)
+            x1 = min(mw, bx + bw + 2)
+            y1 = min(mh, by + bh + 2)
+            is_shadow = _shadow_mask(curr[y0:y1, x0:x1], baseline_bgr[y0:y1, x0:x1])
+            mask_roi = mask[y0:y1, x0:x1]
+            mask_roi[is_shadow] = 0
+            if not np.any(mask):
+                return mask
 
     scale = max(0.5, float(board_radius_px) / 170.0)
     close_k = max(3, int(round(7 * scale)) | 1)
@@ -239,6 +264,7 @@ class DartDetector:
         use_pca_tip: bool = True,
         use_shadow_filter: bool = True,
         debug_detection: bool = False,
+        detect_fps: float = 16.0,
     ) -> None:
         self._board = board
         self.motion_threshold = int(motion_threshold)
@@ -250,6 +276,7 @@ class DartDetector:
         self.use_pca_tip = bool(use_pca_tip)
         self.use_shadow_filter = bool(use_shadow_filter)
         self.debug_detection = bool(debug_detection)
+        self._min_detect_interval = (1.0 / float(detect_fps)) if detect_fps > 0 else 0.0
 
         self.on_dart_detected: Callable[[float, float, np.ndarray], None] | None = None
         self.on_status_change: Callable[[str, str | None], None] | None = None
@@ -261,11 +288,14 @@ class DartDetector:
         self._camera: CameraSource | None = None
 
         self._latest_frame: np.ndarray | None = None
+        self._frame_seq: int = 0
+        self._mask_seq: int = 0
         self._empty_baseline_bgr: np.ndarray | None = None
         self._current_baseline_bgr: np.ndarray | None = None
         self._current_baseline_half: np.ndarray | None = None
+        self._current_baseline_quarter: np.ndarray | None = None
         self._recent_half_gray: collections.deque[np.ndarray] = collections.deque(maxlen=2)
-        self._settled_buffer: collections.deque[np.ndarray] = collections.deque(maxlen=3)
+        self._settled_buffer: collections.deque[np.ndarray] = collections.deque(maxlen=self._buffer_maxlen())
 
         self._state: str = "IDLE"
         self._paused: bool = False
@@ -290,6 +320,9 @@ class DartDetector:
         self._fps_t0 = time.monotonic()
         self._fps_count = 0
 
+    def _buffer_maxlen(self) -> int:
+        return min(max(2, self.settle_frames), 5)
+
     @property
     def state(self) -> str:
         with self._lock:
@@ -299,6 +332,11 @@ class DartDetector:
     def camera_error(self) -> str | None:
         with self._lock:
             return self._camera_error
+
+    @property
+    def mask_seq(self) -> int:
+        with self._lock:
+            return self._mask_seq
 
     @property
     def is_running(self) -> bool:
@@ -333,6 +371,9 @@ class DartDetector:
                 self.settle_ms = max(100, min(1500, int(settle_ms)))
             if settle_frames is not None:
                 self.settle_frames = max(2, min(20, int(settle_frames)))
+                new_maxlen = self._buffer_maxlen()
+                if self._settled_buffer.maxlen != new_maxlen:
+                    self._settled_buffer = collections.deque(self._settled_buffer, maxlen=new_maxlen)
             if use_color_diff is not None:
                 self.use_color_diff = bool(use_color_diff)
             if use_exposure_norm is not None:
@@ -368,6 +409,7 @@ class DartDetector:
                 self._empty_baseline_bgr = frame
                 self._current_baseline_bgr = frame.copy()
                 self._current_baseline_half = half
+                self._current_baseline_quarter = frame[::4, ::4].copy()
                 self._recent_half_gray.clear()
                 self._settled_buffer.clear()
                 self._state = "IDLE"
@@ -389,6 +431,11 @@ class DartDetector:
     def get_frame(self) -> np.ndarray | None:
         with self._lock:
             return None if self._latest_frame is None else self._latest_frame.copy()
+
+    def get_frame_with_seq(self) -> tuple[np.ndarray | None, int]:
+        with self._lock:
+            frame = None if self._latest_frame is None else self._latest_frame.copy()
+            return frame, self._frame_seq
 
     def get_vision_debug_info(self) -> dict[str, Any]:
         with self._lock:
@@ -426,9 +473,12 @@ class DartDetector:
             self._camera = camera_source
             self._camera_error = None
             self._stop_event = stop_event
+            self._latest_frame = None
+            self._frame_seq += 1
             self._empty_baseline_bgr = None
             self._current_baseline_bgr = None
             self._current_baseline_half = None
+            self._current_baseline_quarter = None
             self._recent_half_gray.clear()
             self._settled_buffer.clear()
             self._state = "IDLE"
@@ -463,6 +513,8 @@ class DartDetector:
         with self._lock:
             if self._stop_event is stop_event:
                 self._camera = None
+                self._latest_frame = None
+                self._frame_seq += 1
 
     def set_error(self, message: str | None) -> None:
         with self._lock:
@@ -476,23 +528,68 @@ class DartDetector:
         gray = cv2.cvtColor(half, cv2.COLOR_BGR2GRAY)
         return cv2.GaussianBlur(gray, (5, 5), 0)
 
+    def _set_current_baseline_locked(self, frame_bgr: np.ndarray, half_gray: np.ndarray) -> None:
+        self._current_baseline_bgr = frame_bgr.copy()
+        self._current_baseline_half = half_gray
+        self._current_baseline_quarter = frame_bgr[::4, ::4].copy()
+
     def _run(self, camera: CameraSource, stop_event: threading.Event) -> None:
+        consecutive_failures = 0
+        last_detect_t = 0.0
+        last_cam_version: int | None = None
+        has_version = hasattr(camera, "frame_version")
         try:
             while not stop_event.is_set():
+                if has_version:
+                    cam_ver = camera.frame_version
+                    with self._lock:
+                        skip_static = (
+                            last_cam_version is not None
+                            and cam_ver == last_cam_version
+                            and self._latest_frame is not None
+                            and self._current_baseline_bgr is not None
+                            and self._state == "IDLE"
+                        )
+                    if skip_static:
+                        if stop_event.wait(0.05):
+                            break
+                        continue
+
                 ok, frame = camera.read()
                 if not ok or frame is None:
+                    consecutive_failures += 1
+                    if consecutive_failures == 40:
+                        with self._lock:
+                            self._latest_frame = None
+                            self._frame_seq += 1
+                            self._camera_error = "Camera stream interrupted. Check connection and click Retry."
+                            notify_err: tuple[str, str | None] = (
+                                "PAUSED" if self._paused else self._state,
+                                self._camera_error,
+                            )
+                        if self.on_status_change:
+                            self.on_status_change(*notify_err)
                     if stop_event.wait(0.05):
                         break
                     continue
 
-                now = time.monotonic()
-                half_gray = self._to_half_gray(frame)
-                callback_payload: tuple[float, float, np.ndarray] | None = None
-                status_notify: tuple[str, str | None] | None = None
+                recovered_notify: tuple[str, str | None] | None = None
+                if consecutive_failures >= 40:
+                    with self._lock:
+                        self._camera_error = None
+                        recovered_notify = ("PAUSED" if self._paused else self._state, None)
+                consecutive_failures = 0
+                version_changed = False
+                if has_version:
+                    new_ver = camera.frame_version
+                    version_changed = last_cam_version is not None and new_ver != last_cam_version
+                    last_cam_version = new_ver
 
+                now = time.monotonic()
+                need_detect = False
                 with self._lock:
                     self._latest_frame = frame
-                    self._frame_counter += 1
+                    self._frame_seq += 1
                     self._fps_count += 1
                     elapsed = now - self._fps_t0
                     if elapsed >= 1.0:
@@ -500,21 +597,51 @@ class DartDetector:
                         self._fps_t0 = now
                         self._fps_count = 0
 
-                    # Reset baselines cleanly if frame resolution changed underneath us.
-                    if (
+                    board = self._board
+                    baseline_missing = (
                         self._current_baseline_bgr is None
                         or self._current_baseline_bgr.shape != frame.shape
+                    )
+                    if baseline_missing or self._state == "RESYNCING":
+                        need_detect = True
+                    elif (
+                        not self._paused
+                        and (board is None or (board.is_calibrated and not board.calibration_stale))
+                        and (
+                            version_changed
+                            or self._state != "IDLE"
+                            or (now - last_detect_t) >= self._min_detect_interval
+                        )
                     ):
-                        self._empty_baseline_bgr = frame.copy()
-                        self._current_baseline_bgr = frame.copy()
-                        self._current_baseline_half = half_gray
-                        self._recent_half_gray.clear()
-                        self._settled_buffer.clear()
-                        self._state = "IDLE"
-                        self._still_count = 0
-                        self._still_since = None
-                    else:
-                        callback_payload, status_notify = self._step_locked(frame, half_gray, now)
+                        need_detect = True
+                        if version_changed and self._state == "IDLE":
+                            # Ensure the periodic baseline divergence check fires immediately on the new static frame.
+                            self._frame_counter = 2
+
+                if recovered_notify and self.on_status_change:
+                    self.on_status_change(*recovered_notify)
+
+                callback_payload: tuple[float, float, np.ndarray] | None = None
+                status_notify: tuple[str, str | None] | None = None
+
+                if need_detect:
+                    half_gray = self._to_half_gray(frame)
+                    last_detect_t = now
+                    with self._lock:
+                        # Reset baselines cleanly if frame resolution changed underneath us.
+                        if (
+                            self._current_baseline_bgr is None
+                            or self._current_baseline_bgr.shape != frame.shape
+                        ):
+                            self._empty_baseline_bgr = frame.copy()
+                            self._set_current_baseline_locked(frame, half_gray)
+                            self._recent_half_gray.clear()
+                            self._settled_buffer.clear()
+                            self._state = "IDLE"
+                            self._still_count = 0
+                            self._still_since = None
+                        else:
+                            callback_payload, status_notify = self._step_locked(frame, half_gray, now)
 
                 if status_notify and self.on_status_change:
                     self.on_status_change(*status_notify)
@@ -524,7 +651,7 @@ class DartDetector:
 
                 # Yield gently on synthetic/fast feeds so we don't spin 100% CPU.
                 if camera.index == -1:
-                    stop_event.wait(0.03)
+                    stop_event.wait(0.045)
         finally:
             # Capture thread strictly owns camera.close() to prevent OpenCV C++ races.
             try:
@@ -570,8 +697,7 @@ class DartDetector:
             still_ms = (now - self._still_since) * 1000.0 if self._still_since is not None else 0.0
             if self._resync_immediate or (still_ms >= 250.0 and self._still_count >= 2) or elapsed >= 2.5:
                 self._empty_baseline_bgr = frame.copy()
-                self._current_baseline_bgr = frame.copy()
-                self._current_baseline_half = half_gray
+                self._set_current_baseline_locked(frame, half_gray)
                 self._settled_buffer.clear()
                 self._resync_requested = False
                 self._resync_immediate = False
@@ -591,18 +717,31 @@ class DartDetector:
             return None, None
 
         if self._state == "IDLE":
+            self._frame_counter += 1
             triggered = moving_px > motion_start_px
             # Periodic baseline-ROI divergence trigger catches single-frame/low-FPS/demo darts.
-            if not triggered and self._current_baseline_half is not None and (self._frame_counter % 3 == 0):
-                base_diff = cv2.absdiff(half_gray, self._current_baseline_half)
-                if board is not None and board.is_calibrated and self.use_roi_mask:
-                    roi_full = board.detection_roi_mask(frame.shape[0], frame.shape[1], DETECTION_ROI_SCALE)
-                    roi_half = roi_full[::2, ::2]
-                    base_diff = cv2.bitwise_and(base_diff, roi_half)
-                diverged = int(np.count_nonzero(base_diff > self.motion_threshold))
+            if not triggered and (self._frame_counter % 3 == 0):
                 _, min_area, _ = self._area_bounds_px(board, frame.shape)
-                if diverged > max(20, int(round((min_area / 4.0) * 1.4))):
-                    triggered = True
+                if self.use_color_diff and self._current_baseline_quarter is not None:
+                    q_curr = frame[::4, ::4]
+                    if q_curr.shape == self._current_baseline_quarter.shape:
+                        base_diff = cv2.absdiff(q_curr, self._current_baseline_quarter).max(axis=2)
+                        if board is not None and board.is_calibrated and self.use_roi_mask:
+                            roi_full = board.detection_roi_mask(frame.shape[0], frame.shape[1], DETECTION_ROI_SCALE)
+                            roi_q = roi_full[::4, ::4]
+                            base_diff = cv2.bitwise_and(base_diff, roi_q)
+                        diverged = int(np.count_nonzero(base_diff > self.motion_threshold))
+                        if diverged > max(8, int(round((min_area / 16.0) * 1.4))):
+                            triggered = True
+                elif self._current_baseline_half is not None:
+                    base_diff = cv2.absdiff(half_gray, self._current_baseline_half)
+                    if board is not None and board.is_calibrated and self.use_roi_mask:
+                        roi_full = board.detection_roi_mask(frame.shape[0], frame.shape[1], DETECTION_ROI_SCALE)
+                        roi_half = roi_full[::2, ::2]
+                        base_diff = cv2.bitwise_and(base_diff, roi_half)
+                    diverged = int(np.count_nonzero(base_diff > self.motion_threshold))
+                    if diverged > max(20, int(round((min_area / 4.0) * 1.4))):
+                        triggered = True
 
             if triggered:
                 self._state = "SETTLING"
@@ -641,12 +780,15 @@ class DartDetector:
         if not self._settled_buffer or self._current_baseline_bgr is None:
             return None
 
-        # Multi-frame averaging cancels webcam compression & sensor noise.
-        if len(self._settled_buffer) == 1:
+        # Multi-frame averaging in uint16 cancels webcam noise without float32 stack RAM spikes.
+        n = len(self._settled_buffer)
+        if n == 1:
             settled_bgr = self._settled_buffer[-1]
         else:
-            stack = np.stack([f.astype(np.float32) for f in self._settled_buffer], axis=0)
-            settled_bgr = np.round(stack.mean(axis=0)).astype(np.uint8)
+            acc = np.zeros_like(self._settled_buffer[0], dtype=np.uint16)
+            for f in self._settled_buffer:
+                acc += f
+            settled_bgr = ((acc + (n // 2)) // n).astype(np.uint8)
 
         board = self._board
         radius, min_area, max_area = self._area_bounds_px(board, settled_bgr.shape)
@@ -665,12 +807,12 @@ class DartDetector:
             board_radius_px=radius,
         )
         self._debug_info["last_mask"] = mask
+        self._mask_seq += 1
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             # Quietly absorb small lighting drift.
-            self._current_baseline_bgr = settled_bgr.copy()
-            self._current_baseline_half = half_gray
+            self._set_current_baseline_locked(settled_bgr, half_gray)
             self._debug_info["last_event"] = "drift_absorbed"
             self._debug_info["last_reject_reason"] = "no_contours"
             return None
@@ -680,8 +822,7 @@ class DartDetector:
         self._debug_info["last_area"] = area
 
         if area < min_area:
-            self._current_baseline_bgr = settled_bgr.copy()
-            self._current_baseline_half = half_gray
+            self._set_current_baseline_locked(settled_bgr, half_gray)
             self._debug_info["last_event"] = "rejected"
             self._debug_info["last_reject_reason"] = f"area_too_small ({area:.0f} < {min_area:.0f})"
             if self.debug_detection:
@@ -689,8 +830,7 @@ class DartDetector:
             return None
 
         if area > max_area:
-            self._current_baseline_bgr = settled_bgr.copy()
-            self._current_baseline_half = half_gray
+            self._set_current_baseline_locked(settled_bgr, half_gray)
             self._debug_info["last_event"] = "rejected"
             self._debug_info["last_reject_reason"] = f"area_too_large ({area:.0f} > {max_area:.0f})"
             if self.debug_detection:
@@ -719,8 +859,7 @@ class DartDetector:
             use_exposure_norm=self.use_exposure_norm,
             roi_mask=roi_mask,
         ):
-            self._current_baseline_bgr = settled_bgr.copy()
-            self._current_baseline_half = half_gray
+            self._set_current_baseline_locked(settled_bgr, half_gray)
             self._debug_info["last_event"] = "dart_removed"
             self._debug_info["last_reject_reason"] = "closer_to_empty_baseline"
             if self.debug_detection:
@@ -731,10 +870,10 @@ class DartDetector:
         self._debug_info["last_tip"] = [tip_x, tip_y]
         self._debug_info["last_tail"] = info.get("tail")
         self._debug_info["last_mode"] = info.get("mode")
+        self._mask_seq += 1
 
         # Update baseline regardless so the same dart is never double-counted.
-        self._current_baseline_bgr = settled_bgr.copy()
-        self._current_baseline_half = half_gray
+        self._set_current_baseline_locked(settled_bgr, half_gray)
 
         if board is not None and board.is_calibrated and not board.is_tip_in_scoring_neighborhood(tip_x, tip_y):
             self._debug_info["last_event"] = "rejected"
