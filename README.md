@@ -1,28 +1,52 @@
-# Darts-scorer
-Run the folder on your raspberry pi (or select debian distro). It will tell you what you are missing when you run the file. It will use flask to create a web application and an api where you can connect via an ip address on port 5000. e.g(192.168.1.1:5000). For now it will only use a single camera I might work on adding multi camera support but I can't test it because I only have one camera. For now it isn't brilliant but I am not too sure on how to intergrate machine learning as most of this project was create by claude.
-*ADDED SUPPORT FOR WINDOWS 10-11*
+# Oche — Darts Scorer
 
-KNOWN LIMITATIONS - please read before relying on this:
-  A single ordinary camera cannot see depth, so it cannot always tell
-  a dart's tip apart from its shaft/flight, especially when two darts
-  overlap from the camera's point of view, or near a ring/segment
-  boundary. Lighting changes can also occasionally trigger a false
-  detection. This is why every detected dart is shown with its
-  snapshot for a quick correction, and why manual entry exists as a
-  fallback - treat this as a scoring aid to keep an eye on, not a
-  fully hands-off referee.
+Single-camera X01 (`301` / `501` / `701`) darts scorer web app that runs on **Windows 10/11** and **Linux** (Raspberry Pi OS, Debian, Ubuntu, Arch, Fedora). Connect from any phone, tablet, laptop, or TV on your local network.
 
+## Features
 
-I would recommend a 64bit raspberry pi 3 and above but anything that runs debian should be fine. Will be working on an arch version.
+- **Modern Light & Dark UI** with a one-tap theme switch, smooth animations, responsive mobile controls with a collapsible camera drawer, and a dedicated **TV** display mode.
+- **Camera Detection v2**: per-channel exposure normalization, RGB color differencing, expanded board ROI masking, soft-shadow filtering, dual-baseline bounce-out/removal rejection, wall-clock multi-frame settle averaging, and PCA taper tip estimation.
+- **Editable turn review**: all 3 darts (plus busts and finishes) stay editable until you confirm **Next turn** / **Confirm bust** / **Confirm win** — with camera auto-pause while pulling darts, tap-on-snapshot or manual score editing, dart deletion, and lossless multi-turn undo.
+- **Live checkouts & stats**: dart-count-aware double-out and straight-out routes, 3-dart average, darts thrown, best visit, and recent visit history.
+- **Real-time sync**: Server-Sent Events (`/api/events`) with automatic polling fallback, shared MJPEG frame encoding, active-match persistence across restarts, and optional muted-by-default sound cues.
+- **Manual & demo modes**: works cleanly with no camera attached, or run `--demo` for a built-in virtual dartboard.
 
-As of right now, each detected dart is snapshotted for the correction feature. Those snapshots are only kept in memory while that dart can still be corrected — once its turn ends (scored or busted) or the game finishes, they're automatically dropped, so RAM use stays roughly flat over a session instead of growing with every dart ever thrown. Everything is cleared when the program stops regardless. You can run it in a venv but you can just run it in root.
+## Quick Run
 
-PERFORMANCE ON A PI 3:
-  Defaults are kept at 640x480 to stay smooth on a Pi 3. If the video
-  feels laggy, lower frame_width/frame_height in config.json (created
-  next to this script after your first run), or increase the
-  time.sleep() in _mjpeg_generator() in the .py.
+```bash
+python3 Darts_scorer.py
+# or
+python3 -m oche
+```
 
-This is just a passion project so any and all help will be much appreciated.
+On Windows:
 
-If you are experiencing issues while the program is running please use the debug version located here: https://github.com/Lucamasta9000/Dart-scorer-debug
+```powershell
+py Darts_scorer.py
+```
+
+Useful flags:
+
+- `--demo` — launch with a virtual dartboard (no webcam needed)
+- `--debug` — print verbose detection diagnostics in the terminal (does **not** expose Flask's remote debugger)
+- `--port 5050` — choose a different port if `5000` is busy
+- `--host 127.0.0.1` — restrict access to the local machine
+
+## Setup Guides
+
+- [QUICKSTART.md](QUICKSTART.md) — Raspberry Pi OS / Debian / Ubuntu
+- [ARCH_SETUP_INSTRUCTIONS.md](ARCH_SETUP_INSTRUCTIONS.md) — Arch Linux / Manjaro
+- [WINDOWS_SETUP.md](WINDOWS_SETUP.md) — Windows 10 & Windows 11
+
+## Known Limitations
+
+A single ordinary camera cannot see depth, so overlapping darts or tight wire boundaries can still be misread occasionally. Every detected dart keeps its snapshot while editable (and for one previous turn so an accidental turn advance can still be undone), then older snapshots are automatically pruned from memory. Treat camera scoring as an assistant with one-tap editing and manual entry always ready.
+
+## Development & Tests
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt pytest
+pytest -v
+```

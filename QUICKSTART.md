@@ -1,12 +1,11 @@
-# Quick start
+# Quick Start (Raspberry Pi OS / Debian / Ubuntu)
 
-Get scoring in about 10 minutes: install, point the camera at the board, calibrate, play.
+Get scoring in a few minutes: install, aim the camera, calibrate, play.
 
 ## 1. What you need
 
-- A Raspberry Pi (or any Debian-based machine) — **Pi 4 or newer recommended**, 64-bit OS
-- A USB webcam (UVC-compatible — most are)
-- Your dartboard mounted somewhere the camera can see the whole face of it
+- A Raspberry Pi (**Pi 4 or newer recommended**, 64-bit OS; Pi 3 works best at `640x480`) or any Debian/Ubuntu PC
+- A USB UVC webcam (optional — manual scoring and `--demo` work without one)
 
 ## 2. Install
 
@@ -15,68 +14,64 @@ git clone https://github.com/Lucamasta9000/Darts-scorer.git
 cd Darts-scorer
 ```
 
-Fastest path on Raspberry Pi OS (uses prebuilt system packages instead of compiling OpenCV from source, which can take a very long time on some Pi hardware):
+Fastest path using prebuilt system packages (recommended on Raspberry Pi):
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y python3-opencv python3-flask python3-numpy
+sudo apt-get install -y python3-flask python3-numpy python3-opencv
 ```
 
-Prefer pip / a venv instead?
+Or use a virtual environment with pip:
 
 ```bash
-python3 -m venv --system-site-packages venv
-source venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 3. Run it
+*(On 32-bit Raspberry Pi OS, create the venv with `--system-site-packages` after installing `python3-opencv` via `apt-get` so pip doesn't compile OpenCV from source.)*
+
+## 3. Run
 
 ```bash
-python3 dart_scorer.py
+python3 Darts_scorer.py
 ```
 
-It'll tell you in the terminal if anything's missing. Once it's running, find your Pi's IP address:
+The terminal prints both the local URL and your LAN URL (for example `http://192.168.1.42:5000`). Open that URL from any phone, laptop, or TV on the same Wi-Fi.
+
+To try the app without a webcam:
 
 ```bash
-hostname -I
+python3 Darts_scorer.py --demo
 ```
 
-Then open `http://<that-ip>:5000` from your phone or laptop (same Wi-Fi/network as the Pi). For example:
+## 4. Calibrate
 
+1. Open **Setup** in the top navigation bar.
+2. Click **Refresh snapshot** if needed.
+3. Drag the four handles onto the **outer edge of the double wire** at:
+   - **Top · D20**
+   - **Right · D6**
+   - **Bottom · D3**
+   - **Left · D11**
+   Use Arrow keys (`Shift` for 5 px) to nudge a focused handle accurately.
+4. Confirm the live wireframe overlay lines up with the rings and spider wires, then click **Save calibration**.
+
+Switching between `4:3` and `16:9` resolutions crops a webcam's sensor, so Oche will prompt you to recalibrate.
+
+## 5. Play
+
+1. Click **New game**, add 1–8 players, choose `301`, `501`, or `701`, and toggle **Double out**.
+2. Throw up to 3 darts. Detected darts appear live; tap any dart tile to edit it on its snapshot, pick a manual override, or delete a false detection.
+3. When your turn ends (dart 3, bust, or checkout), detection pauses automatically so pulling darts never scores phantom throws.
+4. Press **Next turn** / **Confirm bust** / **Confirm win** after pulling darts to commit the visit, prune old snapshots, and resync the baseline.
+
+## Troubleshooting detection
+
+Run with verbose detection logs:
+
+```bash
+python3 Darts_scorer.py --debug
 ```
-http://192.168.1.42:5000
-```
 
-## 4. Mount and aim the camera
-
-- Point it at the whole board with a bit of margin around the edge
-- As close to straight-on as you can manage — some angle is fine, steep angles hurt accuracy
-- Mount it securely — if it moves, you'll need to recalibrate
-- Even, steady lighting; avoid backlighting the board or anything that flickers
-
-## 5. Calibrate (one-time, per camera position)
-
-1. On the dashboard, click **Calibrate board**
-2. Click **Refresh snapshot**
-3. Click the outer edge of the double wire, in this exact order:
-   **top → right → bottom → left**, relative to how the board is physically mounted (top is directly above the bullseye — not necessarily where "20" is painted)
-4. Click **Save calibration**
-
-Recalibrate any time the camera or board gets bumped.
-
-## 6. Play
-
-1. Click **New game**, add player names, choose 301/501/701, optionally require a double to finish
-2. Before the first throw (and after pulling darts out between turns), click **Darts pulled — reset board**
-3. Throw. Detected darts show up in real time with their score
-4. Got one wrong? Tap it in the turn strip to correct it (tap the true landing spot on its snapshot) — only works before that turn ends
-5. Camera missed a throw entirely? Use **Manual entry** to add it by hand
-
-## Something not detecting properly?
-
-Run `dart_scorer_debug.py` instead of `dart_scorer.py` — same app, but it prints exactly what's happening in the terminal as you throw (motion detected, contour size, accepted/rejected, and why). Point that output at an issue if you open one.
-
-## Warning
-
-A single camera can't see depth, so it can sometimes misjudge which dart is which, especially near ring boundaries or when darts overlap from the camera's angle. That's what the tap-to-correct and manual entry tools are for — treat this as a scoring aid to keep an eye on, not a fully hands-off referee. See the README for the full list of known limitations.
+You can also toggle **Vision mask** on the camera dock in the Match view to inspect the board ROI, foreground mask, and PCA tip vector.
