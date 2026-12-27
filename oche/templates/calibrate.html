@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% block title %}Setup · Oche{% endblock %}
+{% block page_id %}calibrate{% endblock %}
+
+{% block nav_control %}
+<nav class="seg" id="nav-seg" aria-label="Views">
+  <div class="seg-thumb" aria-hidden="true"></div>
+  <a href="/">Match</a>
+  <a href="/#tv">TV</a>
+  <button type="button" class="active">Setup</button>
+</nav>
+{% endblock %}
+
+{% block top_extra %}
+<a class="btn sm" href="/">Back to match</a>
+{% endblock %}
+
+{% block content %}
+<main class="setup-layout view-panel">
+  <div class="card">
+    <div class="setup-head">
+      <div>
+        <h1 class="setup-title">Board calibration</h1>
+        <p class="setup-sub">Place or drag the four handles onto the outer double wire at 20, 6, 3, and 11.</p>
+      </div>
+      <button type="button" class="btn ghost sm" id="cal-reset-btn">Reset</button>
+    </div>
+
+    <div class="cal-stage" id="cal-stage">
+      <div class="cal-img-wrap" id="cal-img-wrap">
+        <img id="cal-snapshot" alt="Board calibration snapshot" src="/snapshot.jpg">
+        <svg class="cal-wireframe-svg" id="cal-wireframe-svg" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <div id="cal-handles-layer"></div>
+      </div>
+      <div class="camera-placeholder is-hidden" id="cal-placeholder">
+        <p style="margin:0;">No camera snapshot available yet.</p>
+        <button type="button" class="btn sm" id="cal-retry-cam-btn">Retry camera</button>
+      </div>
+      <div class="loupe" id="cal-loupe" aria-hidden="true">
+        <canvas id="cal-loupe-canvas" width="224" height="224"></canvas>
+        <span class="loupe-coords" id="cal-loupe-coords">0, 0</span>
+      </div>
+    </div>
+
+    <div class="cal-footer">
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <button type="button" class="btn sm" id="cal-refresh-btn">Refresh snapshot</button>
+        <span class="setting-desc" id="cal-hint">Arrow keys nudge the focused handle by 1 px.</span>
+      </div>
+      <button type="button" class="btn primary" id="cal-save-btn" disabled>Save calibration</button>
+    </div>
+  </div>
+
+  <div class="col">
+    <div>
+      <h2 class="section-caption">Camera</h2>
+      <div class="settings-group">
+        <div class="setting-col">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+            <label class="setting-label" for="cam-select">Source</label>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="btn ghost sm" id="scan-cams-btn">Scan</button>
+              <button type="button" class="btn ghost sm" id="switch-cam-btn">Use</button>
+            </div>
+          </div>
+          <select id="cam-select" class="select-pill">
+            <option value="0">Camera 0</option>
+          </select>
+          <div class="setting-desc" style="margin-top:6px;">Uses DirectShow on Windows and V4L2 on Linux.</div>
+        </div>
+        <div class="setting-col">
+          <label class="setting-label" for="res-select" style="display:block; margin-bottom:8px;">Resolution</label>
+          <select id="res-select" class="select-pill">
+            <option value="640x480">640 x 480 (Best for Raspberry Pi)</option>
+            <option value="800x600">800 x 600</option>
+            <option value="1280x720">1280 x 720 (Desktop HD)</option>
+          </select>
+          <div class="setting-desc" style="margin-top:6px;">Switching between 4:3 and 16:9 crops webcam view and requires recalibrating.</div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <h2 class="section-caption">Enhanced detection</h2>
+      <div class="settings-group">
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Color diff</div>
+            <div class="setting-desc">Tracks RGB flight colors that grayscale misses.</div>
+          </div>
+          <button type="button" class="ios-switch" id="sw-color-diff" role="switch" aria-checked="true" aria-label="Color diff"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Exposure normalization</div>
+            <div class="setting-desc">Ignores auto-exposure and white-balance drift.</div>
+          </div>
+          <button type="button" class="ios-switch" id="sw-exposure-norm" role="switch" aria-checked="true" aria-label="Exposure normalization"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Board ROI mask</div>
+            <div class="setting-desc">Ignores wall shadows and motion outside the board.</div>
+          </div>
+          <button type="button" class="ios-switch" id="sw-roi-mask" role="switch" aria-checked="true" aria-label="Board ROI mask"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">PCA tip estimation</div>
+            <div class="setting-desc">Locates the entry tip using axis taper analysis.</div>
+          </div>
+          <button type="button" class="ios-switch" id="sw-pca-tip" role="switch" aria-checked="true" aria-label="PCA tip estimation"></button>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Soft-shadow filter</div>
+            <div class="setting-desc">Rejects blurred shadows while keeping dark darts.</div>
+          </div>
+          <button type="button" class="ios-switch" id="sw-shadow-filter" role="switch" aria-checked="true" aria-label="Soft-shadow filter"></button>
+        </div>
+        <div class="setting-col">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <label class="setting-label" for="rng-threshold">Sensitivity threshold</label>
+            <span id="val-threshold" style="font-size:13px; color:var(--ink-2); font-variant-numeric:tabular-nums;">25</span>
+          </div>
+          <input type="range" id="rng-threshold" min="10" max="60" value="25">
+        </div>
+        <div class="setting-col">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <label class="setting-label" for="rng-settle">Settle time (ms)</label>
+            <span id="val-settle" style="font-size:13px; color:var(--ink-2); font-variant-numeric:tabular-nums;">280</span>
+          </div>
+          <input type="range" id="rng-settle" min="100" max="1200" step="20" value="280">
+        </div>
+        <div class="setting-row" style="justify-content:flex-end;">
+          <button type="button" class="btn blue" id="apply-settings-btn">Apply settings</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+{% endblock %}
+
+{% block scripts %}
+<script type="module" src="{{ url_for('static', filename='js/calibrate.js') }}"></script>
+{% endblock %}

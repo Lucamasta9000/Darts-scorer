@@ -1,0 +1,245 @@
+{% extends "base.html" %}
+{% block title %}Oche{% endblock %}
+{% block page_id %}match{% endblock %}
+
+{% block nav_control %}
+<nav class="seg" id="nav-seg" aria-label="Views">
+  <div class="seg-thumb" aria-hidden="true"></div>
+  <button type="button" class="active" data-mode="match">Match</button>
+  <button type="button" data-mode="tv">TV</button>
+  <a href="/calibrate">Setup</a>
+</nav>
+{% endblock %}
+
+{% block top_extra %}
+<button type="button" class="btn ghost icon-only" id="sound-toggle" aria-label="Toggle sound effects" title="Sound effects">
+  <svg id="sound-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
+</button>
+<button type="button" class="btn sm" id="new-game-open">New game</button>
+{% endblock %}
+
+{% block content %}
+<main class="page-shell">
+  <div class="banner-stack" id="banner-stack">
+    <div class="banner is-hidden" id="offline-banner">
+      <span class="banner-text">Connection lost. Reconnecting to Oche server...</span>
+    </div>
+    <div class="banner amber is-hidden" id="cal-banner">
+      <span class="banner-text" id="cal-banner-text">Board calibration is needed for automatic camera scoring.</span>
+      <a class="btn sm" href="/calibrate">Calibrate</a>
+    </div>
+    <div class="banner red is-hidden" id="cam-banner">
+      <span class="banner-text" id="cam-banner-text">No camera detected. Manual entry works as usual.</span>
+      <button type="button" class="btn sm" id="retry-cam-btn">Retry camera</button>
+    </div>
+  </div>
+
+  <!-- Empty state when no match exists -->
+  <section class="card empty-state is-hidden" id="empty-state">
+    <h1>Ready to play</h1>
+    <p>Start a 301, 501, or 701 game for 1 to 8 players with live checkouts and optional camera scoring.</p>
+    <button type="button" class="btn primary lg" id="empty-new-game">Start match</button>
+  </section>
+
+  <!-- Match Workspace -->
+  <section class="match-layout view-panel is-hidden" id="match-view">
+    <div class="col">
+      <div class="card" id="score-card">
+        <div class="scores-grid" id="players-grid"></div>
+
+        <div class="collapse-grid collapsed" id="checkout-collapse">
+          <div class="collapse-inner">
+            <div class="checkout-row">
+              <span class="checkout-caption" id="checkout-caption">Checkout</span>
+              <div class="checkout-chips" id="checkout-chips"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="winner-panel is-hidden" id="winner-panel">
+          <h2 id="winner-title">Winner</h2>
+          <p id="winner-sub"></p>
+          <div class="winner-actions">
+            <button type="button" class="btn primary lg" id="rematch-btn">Rematch</button>
+            <button type="button" class="btn lg" id="winner-new-game-btn">New game</button>
+            <button type="button" class="btn ghost lg" id="winner-undo-btn">Undo winning dart</button>
+          </div>
+        </div>
+
+        <div id="active-turn-controls">
+          <div class="turn-area">
+            <div class="turn-grid" id="turn-grid"></div>
+            <p class="turn-note" id="turn-note"></p>
+          </div>
+
+          <div class="action-row">
+            <div class="action-left">
+              <button type="button" class="btn primary lg" id="next-turn-btn">Next turn</button>
+              <button type="button" class="btn lg" id="undo-btn">Undo</button>
+            </div>
+            <button type="button" class="btn ghost sm" id="keypad-toggle">Hide keypad</button>
+          </div>
+
+          <div class="collapse-grid" id="keypad-collapse">
+            <div class="collapse-inner">
+              <div class="keypad-inner">
+                <div class="seg full mult" id="mult-seg" aria-label="Multiplier">
+                  <div class="seg-thumb" aria-hidden="true"></div>
+                  <button type="button" class="active" data-mult="1">Single</button>
+                  <button type="button" data-mult="2">Double</button>
+                  <button type="button" data-mult="3">Triple</button>
+                </div>
+                <div class="num-grid" id="num-grid"></div>
+                <div class="special-row">
+                  <button type="button" class="key-btn outer" data-special-label="25">25</button>
+                  <button type="button" class="key-btn bull" data-special-label="BULL">Bull</button>
+                  <button type="button" class="key-btn miss" data-special-label="MISS">Miss</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="col">
+      <div class="mobile-cam-bar">
+        <span class="section-caption" style="padding:0;">Board camera</span>
+        <button type="button" class="btn sm" id="mobile-cam-toggle">Show camera</button>
+      </div>
+
+      <div class="camera-collapse" id="camera-collapse">
+        <div class="camera-collapse-inner">
+          <div class="card">
+            <div class="camera-frame">
+              <img id="live-feed" alt="Live dartboard camera feed" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==">
+              <div class="camera-placeholder is-hidden" id="cam-placeholder">
+                <p id="cam-placeholder-text" style="margin:0;">Camera offline. Manual scoring is active.</p>
+                <button type="button" class="btn sm" id="placeholder-retry-btn">Retry camera</button>
+              </div>
+              <div class="cam-status-pill" id="cam-status-pill">
+                <span class="dot" id="cam-status-dot"></span>
+                <span id="cam-status-text">Ready</span>
+              </div>
+              <div class="cam-dock" role="toolbar" aria-label="Camera controls">
+                <button type="button" class="dock-btn" id="wireframe-btn">Wireframe</button>
+                <button type="button" class="dock-btn" id="mask-btn">Vision mask</button>
+                <button type="button" class="dock-btn" id="pause-btn">Pause</button>
+                <button type="button" class="dock-btn" id="resync-btn">Resync</button>
+                <button type="button" class="dock-btn is-hidden" id="demo-throw-btn">Throw dart</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <h2 class="section-caption">Recent visits</h2>
+        <div class="inset-list" id="history-list"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TV Display Mode -->
+  <section class="tv-layout view-panel is-hidden" id="tv-view">
+    <div class="tv-scores" id="tv-scores-grid"></div>
+    <div class="tv-bottom">
+      <div class="tv-panel">
+        <p class="tv-panel-label" id="tv-visit-label">Current visit</p>
+        <div class="turn-grid" id="tv-turn-grid"></div>
+      </div>
+      <div class="tv-panel" style="display:flex; flex-direction:column; justify-content:center;">
+        <p class="tv-panel-label" id="tv-checkout-label">Checkout</p>
+        <div class="tv-checkout-chips" id="tv-checkout-chips"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Edit Dart Sheet -->
+<div class="sheet-backdrop" id="correct-sheet" role="dialog" aria-modal="true" aria-labelledby="correct-title">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h2 id="correct-title">Edit dart</h2>
+      <button type="button" class="btn ghost sm" data-close-sheet="correct-sheet">Done</button>
+    </div>
+    <div class="sheet-body">
+      <div class="seg full" id="correct-seg" style="margin-bottom:14px;">
+        <div class="seg-thumb" aria-hidden="true"></div>
+        <button type="button" class="active" data-tab="snap">Tap snapshot</button>
+        <button type="button" data-tab="manual">Pick score</button>
+      </div>
+
+      <div id="correct-snap-pane">
+        <div class="snap-wrap">
+          <img id="correct-img" alt="Dart snapshot for correction">
+        </div>
+        <p class="setting-desc" style="margin-top:10px;">Tap where the dart tip landed to recalculate the score and move the live marker.</p>
+      </div>
+
+      <div id="correct-manual-pane" class="is-hidden">
+        <div class="seg full mult" id="modal-mult-seg">
+          <div class="seg-thumb" aria-hidden="true"></div>
+          <button type="button" class="active" data-mult="1">Single</button>
+          <button type="button" data-mult="2">Double</button>
+          <button type="button" data-mult="3">Triple</button>
+        </div>
+        <div class="num-grid" id="modal-num-grid"></div>
+        <div class="special-row">
+          <button type="button" class="key-btn outer" data-modal-special="25">25</button>
+          <button type="button" class="key-btn bull" data-modal-special="BULL">Bull</button>
+          <button type="button" class="key-btn miss" data-modal-special="MISS">Miss</button>
+        </div>
+      </div>
+    </div>
+    <div class="sheet-foot">
+      <button type="button" class="btn ghost sm" style="color:var(--red);" id="delete-dart-btn">Delete dart</button>
+      <button type="button" class="btn sm" data-close-sheet="correct-sheet">Cancel</button>
+    </div>
+  </div>
+</div>
+
+<!-- New Game Sheet -->
+<div class="sheet-backdrop" id="new-game-sheet" role="dialog" aria-modal="true" aria-labelledby="new-game-title">
+  <div class="sheet" style="max-width:440px;">
+    <div class="sheet-head">
+      <h2 id="new-game-title">New game</h2>
+      <button type="button" class="btn ghost sm" data-close-sheet="new-game-sheet">Cancel</button>
+    </div>
+    <div class="sheet-body" style="display:flex; flex-direction:column; gap:14px;">
+      <div>
+        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
+          <span class="setting-label">Players (1 to 8)</span>
+          <button type="button" class="btn ghost sm" id="add-player-btn">Add player</button>
+        </div>
+        <div id="player-inputs" style="display:flex; flex-direction:column; gap:8px;"></div>
+      </div>
+
+      <div>
+        <span class="setting-label" style="display:block; margin-bottom:6px;">Starting score</span>
+        <div class="seg full" id="ng-score-seg">
+          <div class="seg-thumb" aria-hidden="true"></div>
+          <button type="button" data-score="301">301</button>
+          <button type="button" class="active" data-score="501">501</button>
+          <button type="button" data-score="701">701</button>
+        </div>
+      </div>
+
+      <div style="display:flex; align-items:center; justify-content:space-between;">
+        <div>
+          <div class="setting-label">Double out</div>
+          <div class="setting-desc">Finish on a double or inner bull.</div>
+        </div>
+        <button type="button" class="ios-switch" id="ng-double-out" role="switch" aria-checked="true" aria-label="Double out"></button>
+      </div>
+    </div>
+    <div class="sheet-foot">
+      <button type="button" class="btn primary lg" style="width:100%;" id="start-game-btn">Start match</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script type="module" src="{{ url_for('static', filename='js/match.js') }}"></script>
+{% endblock %}

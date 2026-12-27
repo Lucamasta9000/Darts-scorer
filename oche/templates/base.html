@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{% block title %}Oche{% endblock %}</title>
+<script>
+(function(){
+  var t = "light";
+  try {
+    var saved = localStorage.getItem("oche-theme");
+    if (saved === "dark" || saved === "light") {
+      t = saved;
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      t = "dark";
+    }
+  } catch (e) {}
+  document.documentElement.setAttribute("data-theme", t);
+  requestAnimationFrame(function(){ document.documentElement.classList.add("theme-ready"); });
+})();
+</script>
+<link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/layout.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/components.css') }}">
+</head>
+<body data-page="{% block page_id %}{% endblock %}" data-demo="{{ 'true' if demo_mode else 'false' }}">
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/" aria-label="Oche home">
+      <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+        <circle cx="14" cy="14" r="13" fill="var(--ink)" opacity="0.08"/>
+        <circle cx="14" cy="14" r="10.5" fill="none" stroke="var(--green)" stroke-width="2.6"/>
+        <circle cx="14" cy="14" r="5" fill="var(--red)"/>
+      </svg>
+      <span class="brand-name">Oche</span>
+      <span class="format-pill is-hidden" id="format-pill"></span>
+    </a>
+
+    <div class="nav-seg-wrap">
+      {% block nav_control %}{% endblock %}
+    </div>
+
+    <div class="top-actions">
+      <button type="button" class="btn theme-btn" id="theme-toggle" aria-label="Switch color theme">
+        <svg id="theme-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
+        <span class="theme-label-text" id="theme-label">Dark</span>
+      </button>
+      {% block top_extra %}{% endblock %}
+    </div>
+  </div>
+</header>
+
+{% block content %}{% endblock %}
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+{% block scripts %}{% endblock %}
+</body>
+</html>
